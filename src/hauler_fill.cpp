@@ -304,6 +304,20 @@ static bool IsWheelLoaderName(const char* name) {
            IsMachineVariant(name, "front_loader");
 }
 
+static bool IsExcludedMachineName(const char* name) {
+    if (!name || !name[0]) return false;
+    static const char* const kExcluded[] = {
+        "crusher", "screener", "feeder", "breaker", "conveyor",
+        "trommel", "wash", "excavator", "dozer", "grader",
+        "compactor", "roller", "paver", "chipper", "harvester",
+        "dirtbike", "forklift"
+    };
+    for (size_t i = 0; i < sizeof(kExcluded) / sizeof(kExcluded[0]); ++i) {
+        if (ContainsCaseInsensitive(name, kExcluded[i])) return true;
+    }
+    return false;
+}
+
 static bool IsBucketName(const char* name) {
     if (!name || !name[0]) return false;
     return IsMachineVariant(name, "bucket") ||
@@ -388,6 +402,7 @@ static void LoadSettingsFromIni() {
 struct SehSiteRead {
     bool ok;
     bool onFoot;
+    int32_t vehicleKind;
     int32_t seatIdx;
     int32_t ctrlMode;
     int32_t debugContIdx;
@@ -438,6 +453,66 @@ static void CopyGStrBounded(const GStr* gs, char* dst, size_t dstSize) {
     dst[copyLen] = 0;
 }
 
+static int32_t FindOwnedContainerIdx(
+    uintptr_t site,
+    uintptr_t ownBegin,
+    size_t ownCount,
+    uintptr_t machPtr,
+    int32_t machIdx
+) {
+    if (machPtr && ownBegin && ownCount > 0) {
+        for (size_t k = 0; k < ownCount; ++k) {
+            uintptr_t entry = ownBegin + k * game_offsets::CONT_OWNER_STRIDE;
+            if (*(const uintptr_t*)(entry + game_offsets::CONT_OWNER_MACHINE) == machPtr) {
+                int32_t idx = *(const int32_t*)(entry + game_offsets::CONT_OWNER_INDEX);
+                if (idx >= 0) return idx;
+            }
+        }
+    }
+    if (g_contForMachine && machIdx >= 0) {
+        return g_contForMachine(site, (uint32_t)machIdx);
+    }
+    return -1;
+}
+
+static int32_t FindMachineIndexByPtr(uintptr_t mBegin, size_t mCount, uintptr_t machPtr) {
+    if (!mBegin || !machPtr) return -1;
+    for (size_t i = 0; i < mCount; ++i) {
+        if (*(const uintptr_t*)(mBegin + i * sizeof(uintptr_t)) == machPtr) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+static bool TryClassifyAttachedContainer(
+    uintptr_t contBegin,
+    size_t contCount,
+    int32_t candIdx,
+    uintptr_t attMachPtr,
+    const char* candName,
+    SehSiteRead* out,
+    int* outVehKind
+) {
+    if (candIdx < 0 || (size_t)candIdx >= contCount) return false;
+    const GameContainer* cc = (const GameContainer*)(contBegin + (size_t)candIdx * game_offsets::CONTAINER_STRIDE);
+    bool cGrid = false;
+    if (IsContainerValid(cc, false, &cGrid) && cGrid) {
+        *outVehKind = VK_HAULER;
+        out->isBucket = false;
+    } else if (candName && candName[0] && IsBucketName(candName)) {
+        *outVehKind = VK_LOADER;
+        out->isBucket = true;
+    } else {
+        return false;
+    }
+    out->attachMachinePtr = attMachPtr;
+    if (candName && candName[0]) {
+        snprintf(out->attachName, sizeof(out->attachName), "%s", candName);
+    }
+    return true;
+}
+
 static void SehReadSiteAndContainer(
     uintptr_t site,
     uintptr_t controlledMachine,
@@ -479,9 +554,11 @@ static void SehReadSiteAndContainer(
                       StrCaseEq(out->machineName, "on_foot");
 
         int vehicleKind = VK_NONE;
+        bool checkAutoDetect = false;
         if (machPtr && !out->onFoot) {
             if (IsHaulerName(out->machineName)) vehicleKind = VK_HAULER;
             else if (IsWheelLoaderName(out->machineName)) vehicleKind = VK_LOADER;
+            else if (!IsExcludedMachineName(out->machineName)) checkAutoDetect = true;
         }
 
         // Read site material palette
@@ -504,12 +581,24 @@ static void SehReadSiteAndContainer(
             }
         }
 
-        // Find owned hauler bed or attached wheel-loader bucket container
-        if (vehicleKind != VK_NONE && machPtr && !out->onFoot) {
+        // Find owned hauler bed (vanilla or modded) or attached wheel-loader bucket container
+        if ((vehicleKind != VK_NONE || checkAutoDetect) && machPtr && !out->onFoot) {
             uintptr_t contBegin = *(const uintptr_t*)(site + game_offsets::SITE_CONTAINERS_VEC);
             uintptr_t contEnd   = *(const uintptr_t*)(site + game_offsets::SITE_CONTAINERS_VEC + 8);
             uintptr_t attBegin  = *(const uintptr_t*)(site + game_offsets::SITE_ATTACHMENTS_VEC);
             uintptr_t attEnd    = *(const uintptr_t*)(site + game_offsets::SITE_ATTACHMENTS_VEC + 8);
+            uintptr_t mBegin    = *(const uintptr_t*)(site + game_offsets::SITE_MACHINES_VEC);
+            uintptr_t mEnd      = *(const uintptr_t*)(site + game_offsets::SITE_MACHINES_VEC + 8);
+            uintptr_t ownBegin  = *(const uintptr_t*)(site + game_offsets::SITE_CONT_OWNERS_VEC);
+            uintptr_t ownEnd    = *(const uintptr_t*)(site + game_offsets::SITE_CONT_OWNERS_VEC + 8);
+
+            size_t ownCount = 0;
+            if (ownBegin && ownEnd > ownBegin && ((size_t)(ownEnd - ownBegin) % game_offsets::CONT_OWNER_STRIDE) == 0) {
+                ownCount = (size_t)(ownEnd - ownBegin) / game_offsets::CONT_OWNER_STRIDE;
+                if (ownCount > 256) ownCount = 0;
+            }
+            size_t mCount = (mBegin && mEnd > mBegin) ? ((size_t)(mEnd - mBegin) / sizeof(uintptr_t)) : 0;
+            if (mCount > 256) mCount = 0;
 
             if (contBegin && contEnd > contBegin) {
                 size_t contBytes = (size_t)(contEnd - contBegin);
@@ -520,37 +609,8 @@ static void SehReadSiteAndContainer(
                         bool allowContainer = true;
 
                         if (vehicleKind == VK_HAULER) {
-                            uintptr_t ownBegin = *(const uintptr_t*)(site + game_offsets::SITE_CONT_OWNERS_VEC);
-                            uintptr_t ownEnd   = *(const uintptr_t*)(site + game_offsets::SITE_CONT_OWNERS_VEC + 8);
-                            if (ownBegin && ownEnd > ownBegin) {
-                                size_t ownBytes = (size_t)(ownEnd - ownBegin);
-                                if (ownBytes % game_offsets::CONT_OWNER_STRIDE == 0) {
-                                    size_t ownCount = ownBytes / game_offsets::CONT_OWNER_STRIDE;
-                                    if (ownCount <= 256) {
-                                        for (size_t i = 0; i < ownCount; ++i) {
-                                            uintptr_t entry = ownBegin + i * game_offsets::CONT_OWNER_STRIDE;
-                                            uintptr_t ownerMach = *(const uintptr_t*)(entry + game_offsets::CONT_OWNER_MACHINE);
-                                            if (ownerMach == machPtr) {
-                                                foundIdx = *(const int32_t*)(entry + game_offsets::CONT_OWNER_INDEX);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            foundIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, machPtr, out->seatIdx);
                         } else if (vehicleKind == VK_LOADER) {
-                            uintptr_t mBegin = *(const uintptr_t*)(site + game_offsets::SITE_MACHINES_VEC);
-                            uintptr_t mEnd   = *(const uintptr_t*)(site + game_offsets::SITE_MACHINES_VEC + 8);
-                            uintptr_t ownBegin = *(const uintptr_t*)(site + game_offsets::SITE_CONT_OWNERS_VEC);
-                            uintptr_t ownEnd   = *(const uintptr_t*)(site + game_offsets::SITE_CONT_OWNERS_VEC + 8);
-                            size_t ownCount = 0;
-                            if (ownBegin && ownEnd > ownBegin && ((size_t)(ownEnd - ownBegin) % game_offsets::CONT_OWNER_STRIDE) == 0) {
-                                ownCount = (size_t)(ownEnd - ownBegin) / game_offsets::CONT_OWNER_STRIDE;
-                                if (ownCount > 256) ownCount = 0;
-                            }
-                            size_t mCount = (mBegin && mEnd > mBegin) ? ((size_t)(mEnd - mBegin) / sizeof(uintptr_t)) : 0;
-                            if (mCount > 256) mCount = 0;
-
                             // 1) Scan attachment Machine* entries whose ATT_CARRIER_MACHINE == machPtr
                             if (g_findAttachment && mCount > 0) {
                                 for (size_t i = 0; i < mCount; ++i) {
@@ -567,17 +627,7 @@ static void SehReadSiteAndContainer(
                                         snprintf(out->attachName, sizeof(out->attachName), "%s", candName);
                                     }
                                     if (!candName[0] || IsBucketName(candName)) {
-                                        int32_t cIdx = -1;
-                                        for (size_t k = 0; k < ownCount; ++k) {
-                                            uintptr_t entry = ownBegin + k * game_offsets::CONT_OWNER_STRIDE;
-                                            if (*(const uintptr_t*)(entry + game_offsets::CONT_OWNER_MACHINE) == m) {
-                                                cIdx = *(const int32_t*)(entry + game_offsets::CONT_OWNER_INDEX);
-                                                break;
-                                            }
-                                        }
-                                        if (cIdx < 0 && g_contForMachine) {
-                                            cIdx = g_contForMachine(site, (uint32_t)i);
-                                        }
+                                        int32_t cIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, m, (int32_t)i);
                                         if (cIdx >= 0) {
                                             foundIdx = cIdx;
                                             out->attachMachinePtr = m;
@@ -600,17 +650,7 @@ static void SehReadSiteAndContainer(
                                     CopyGStrBounded((const GStr*)(m + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
                                     if (!IsMatchingCompanionBucket(out->machineName, candName)) continue;
 
-                                    int32_t cIdx = -1;
-                                    for (size_t k = 0; k < ownCount; ++k) {
-                                        uintptr_t entry = ownBegin + k * game_offsets::CONT_OWNER_STRIDE;
-                                        if (*(const uintptr_t*)(entry + game_offsets::CONT_OWNER_MACHINE) == m) {
-                                            cIdx = *(const int32_t*)(entry + game_offsets::CONT_OWNER_INDEX);
-                                            break;
-                                        }
-                                    }
-                                    if (cIdx < 0 && g_contForMachine) {
-                                        cIdx = g_contForMachine(site, (uint32_t)i);
-                                    }
+                                    int32_t cIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, m, (int32_t)i);
                                     if (cIdx >= 0) {
                                         snprintf(out->attachName, sizeof(out->attachName), "%s", candName);
                                         foundIdx = cIdx;
@@ -667,10 +707,87 @@ static void SehReadSiteAndContainer(
                                     }
                                 }
                             }
+                        } else if (checkAutoDetect) {
+                            // Auto-detect modded haulers (direct ContainerGrid bed), carried tipper beds, or modded loader buckets
+                            int32_t directIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, machPtr, out->seatIdx);
+                            if (directIdx >= 0 && (size_t)directIdx < contCount) {
+                                const GameContainer* dc = (const GameContainer*)(contBegin + (size_t)directIdx * game_offsets::CONTAINER_STRIDE);
+                                bool dcHasGrid = false;
+                                if (IsContainerValid(dc, false, &dcHasGrid) && dcHasGrid) {
+                                    foundIdx = directIdx;
+                                    vehicleKind = VK_HAULER;
+                                }
+                            }
+
+                            // Check carried/attached sub-machines (e.g. hooklift tipper bed, dump trailer, or modded loader bucket)
+                            if (foundIdx < 0 && g_findAttachment) {
+                                uintptr_t selfAtt = g_findAttachment(site, machPtr);
+                                uintptr_t selfCar = selfAtt ? *(const uintptr_t*)(selfAtt + game_offsets::ATT_CARRIER_MACHINE) : 0;
+                                if (selfCar && selfCar != machPtr) {
+                                    int32_t carIdx = FindMachineIndexByPtr(mBegin, mCount, selfCar);
+                                    int32_t cIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, selfCar, carIdx);
+                                    char candName[64];
+                                    CopyGStrBounded((const GStr*)(selfCar + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
+                                    if (TryClassifyAttachedContainer(contBegin, contCount, cIdx, selfCar, candName, out, &vehicleKind)) {
+                                        foundIdx = cIdx;
+                                    }
+                                }
+                            }
+
+                            if (foundIdx < 0 && g_findAttachment && mCount > 0) {
+                                for (size_t i = 0; i < mCount; ++i) {
+                                    uintptr_t m = *(const uintptr_t*)(mBegin + i * sizeof(uintptr_t));
+                                    if (!m || m == machPtr) continue;
+                                    uintptr_t att = g_findAttachment(site, m);
+                                    if (!att) continue;
+                                    if (*(const uintptr_t*)(att + game_offsets::ATT_CARRIER_MACHINE) != machPtr) continue;
+
+                                    int32_t cIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, m, (int32_t)i);
+                                    char candName[64];
+                                    CopyGStrBounded((const GStr*)(m + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
+                                    if (TryClassifyAttachedContainer(contBegin, contCount, cIdx, m, candName, out, &vehicleKind)) {
+                                        foundIdx = cIdx;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (foundIdx < 0 && attBegin && attEnd > attBegin) {
+                                size_t attBytes = (size_t)(attEnd - attBegin);
+                                if (attBytes % game_offsets::ATTACH_STRIDE == 0) {
+                                    size_t attCount = attBytes / game_offsets::ATTACH_STRIDE;
+                                    if (attCount <= 256) {
+                                        for (size_t i = 0; i < attCount; ++i) {
+                                            uintptr_t entry = attBegin + i * game_offsets::ATTACH_STRIDE;
+                                            int32_t machA = *(const int32_t*)(entry + game_offsets::ATTACH_MACH_A);
+                                            int32_t machB = *(const int32_t*)(entry + game_offsets::ATTACH_MACH_B);
+                                            int32_t attContIdx = *(const int32_t*)(entry + game_offsets::ATTACH_CONTAINER);
+                                            if (machA == out->seatIdx || machB == out->seatIdx) {
+                                                int32_t otherIdx = (machA != out->seatIdx) ? machA : machB;
+                                                uintptr_t attMachPtr = (otherIdx >= 0 && (size_t)otherIdx < mCount)
+                                                                       ? *(const uintptr_t*)(mBegin + (size_t)otherIdx * sizeof(uintptr_t))
+                                                                       : 0;
+                                                if (attContIdx < 0) {
+                                                    attContIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, attMachPtr, otherIdx);
+                                                }
+                                                char candName[64];
+                                                CopyGStrBounded((const GStr*)(entry + game_offsets::ATTACH_NAME), candName, sizeof(candName));
+                                                if (!candName[0] && attMachPtr) {
+                                                    CopyGStrBounded((const GStr*)(attMachPtr + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
+                                                }
+                                                if (TryClassifyAttachedContainer(contBegin, contCount, attContIdx, attMachPtr, candName, out, &vehicleKind)) {
+                                                    foundIdx = attContIdx;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
 
-                        // Fallback to engine ContainerForMachine if still unresolved
-                        if (foundIdx < 0 && !out->nonBucketAttached && g_contForMachine && out->seatIdx >= 0) {
+                        // Fallback to engine ContainerForMachine if still unresolved for explicit vanilla types
+                        if (foundIdx < 0 && vehicleKind != VK_NONE && !out->nonBucketAttached && g_contForMachine && out->seatIdx >= 0) {
                             foundIdx = g_contForMachine(site, (uint32_t)out->seatIdx);
                             if (foundIdx >= 0 && vehicleKind == VK_LOADER) {
                                 out->isBucket = true;
@@ -796,6 +913,7 @@ static void SehReadSiteAndContainer(
                 }
             }
         }
+        out->vehicleKind = vehicleKind;
         out->ok = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         out->ok = false;
@@ -1124,11 +1242,7 @@ static void OnTick(uintptr_t site) {
 
     uintptr_t controlled = snap.machinePtr;
     const char* machName = snap.machineName;
-    int vehKind = VK_NONE;
-    if (controlled && !snap.onFoot) {
-        if (IsHaulerName(machName)) vehKind = VK_HAULER;
-        else if (IsWheelLoaderName(machName)) vehKind = VK_LOADER;
-    }
+    int vehKind = (controlled && !snap.onFoot) ? snap.vehicleKind : VK_NONE;
 
     bool inVehicle = (!snap.onFoot) && (vehKind != VK_NONE) && snap.hasContainer;
     bool isBucket = inVehicle && snap.isBucket;
@@ -1175,23 +1289,25 @@ static void OnTick(uintptr_t site) {
         static int32_t s_logCont = -999;
         static bool s_logHas = false;
         static bool s_logMpBlocked = false;
+        static int s_logKind = -1;
         static int s_logSimMach = -999;
         static int s_logSimCont = -999;
         static char s_logMach[64] = {};
         if (site != s_logSite || snap.seatIdx != s_logSeat || snap.ctrlMode != s_logMode ||
             snap.debugContIdx != s_logCont || snap.hasContainer != s_logHas || mpBlocked != s_logMpBlocked ||
-            simMach != s_logSimMach || simCont != s_logSimCont || strcmp(machName, s_logMach) != 0) {
+            vehKind != s_logKind || simMach != s_logSimMach || simCont != s_logSimCont || strcmp(machName, s_logMach) != 0) {
             s_logSite = site;
             s_logSeat = snap.seatIdx;
             s_logMode = snap.ctrlMode;
             s_logCont = snap.debugContIdx;
             s_logHas = snap.hasContainer;
             s_logMpBlocked = mpBlocked;
+            s_logKind = vehKind;
             s_logSimMach = simMach;
             s_logSimCont = simCont;
             snprintf(s_logMach, sizeof(s_logMach), "%s", machName);
-            ml->Log(MOD, "state site=0x%llX apiCtrl=0x%llX mach='%s' seat=%d mode=%d cont=%d en=%u valid=%d att='%s' has=%d grid=%d half=(%.2f,%.2f,%.2f) gCap=%.2f gRem=%.2f mp=%d p=%d sim=%d/%d/%d blk=%d",
-                    (unsigned long long)site, (unsigned long long)apiControlled, machName,
+            ml->Log(MOD, "state site=0x%llX apiCtrl=0x%llX mach='%s' kind=%d seat=%d mode=%d cont=%d en=%u valid=%d att='%s' has=%d grid=%d half=(%.2f,%.2f,%.2f) gCap=%.2f gRem=%.2f mp=%d p=%d sim=%d/%d/%d blk=%d",
+                    (unsigned long long)site, (unsigned long long)apiControlled, machName, vehKind,
                     snap.seatIdx, snap.ctrlMode, snap.debugContIdx, (unsigned)snap.debugContEnabled,
                     (int)snap.debugContValid, snap.attachName, (int)snap.hasContainer, (int)snap.hasGrid,
                     snap.containerCopy.half_x, snap.containerCopy.half_y, snap.containerCopy.half_z,

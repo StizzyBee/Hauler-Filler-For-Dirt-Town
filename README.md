@@ -8,8 +8,8 @@ A C++ code mod for **Dirt Town** (`0.2.0`, build `5c25db8fe242`) using **Dirt To
 
 ## Features
 
-- **Haulers (`ContainerGrid`):** Fills directly into the bed's grid container for even, zero-overspill loading.
-- **Wheel Loader Buckets:** Detects attached loader buckets (`bucket`, `large_bucket`, `loader_planing_bucket`, `loader_rock_bucket`, `flipper`, companion buckets) and pours inside the bucket bounds with an automatic `4` grains/tick cap.
+- **Vanilla & Modded Haulers (`ContainerGrid`):** Fills directly into the bed's grid container for even, zero-overspill loading — works for vanilla haulers, modded dump trucks/haulers (e.g. `mj_da60`), and carried tipper beds (e.g. `hooklift_tipper`).
+- **Wheel Loader Buckets (Vanilla & Modded):** Detects attached loader buckets (`bucket`, `large_bucket`, `loader_planing_bucket`, `loader_rock_bucket`, `flipper`, companion buckets) and pours inside the bucket bounds with an automatic `4` grains/tick cap.
 - **Any Active Site Material:** Automatically reads the material palette from the active site (`gravel`, `dirt`, `sand`, `rock`, etc.). *(Note: `rock` pours as loose rock grains.)*
 - **Anti-Overspill & Safety Guards:**
   - Stops automatically at your **Target Fill %** (`10%–100%`, default `85%`) or when the container is full.

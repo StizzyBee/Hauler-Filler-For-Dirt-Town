@@ -1,9 +1,9 @@
-// Dirt Town Mod Loader 2.0: what a code mod (a .dll in its mod folder) gets from the loader.
+// Dirt Town Mod Loader 4.0: what a code mod (a .dll in its mod folder) gets from the loader.
 //
 // The loader owns every change to the game's code. A mod never patches the game itself: it asks for events (the
 // moments it wants to run in) and the loader calls it there. Two mods can then never fight over the same bytes,
 // and when the game updates only the loader has to follow.
-// A mod that needs a place no event covers (or a game build the events are not ported to) asks the loader to hook
+// A mod that needs a place no event covers asks the loader to hook
 // a call for it: HookCall (API version 2, loader 2.0.3). The loader checks the bytes, chains mods that hook the same
 // call and refuses calls it changed itself.
 //
@@ -87,7 +87,7 @@ typedef struct MLImGui {
 
 typedef struct MLApi {
     int version;                                          // ML_API_VERSION of this table
-    const char* loader_version;                           // "2.2.0"
+    const char* loader_version;                           // "4.0.0"
     uint8_t* game;                                        // dirttown.exe in memory (its base)
 
     // write a line to mods\modloader.log: "<mod>: <text>"
@@ -133,14 +133,13 @@ typedef struct MLApi {
     const char* game_id;
     const char* game_version;                             // "0.1.0" ("" when not found)
     const char* steam_branch;                             // the branch picked in Steam: "public", "staging" ("" not Steam)
-    // 1: the loader's own game changes are in (this game_id is one the loader is made for), so events fire and mod
-    // machines and the spawner work. 0: another build: only files, maps and HookCall work, events never fire.
+    // Check individual subscription results even when integration is available.
+    // Loader 4 skips native plugins on unknown game builds.
     int engine;
 
     // ---- version 4 (loader 2.3.0). Only read these when version >= 4.
 
-    // The game's own Luau (the scripts of official-format mods), found by the loader on any game build: null when
-    // it was not found. A code mod adds Luau functions with LuauFunction; MLLuau below is the C API to write them.
+    // Optional. Null when extended Luau is disabled or unavailable.
     const struct MLLuau* luau;
     // Add a function every mod script gets, as lib.name (lib "loader" or a table of your own, made when missing;
     // the game's own globals and the loader's libraries cannot be replaced). Call it from DllMain: scripts made

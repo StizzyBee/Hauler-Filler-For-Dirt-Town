@@ -2,7 +2,7 @@
 
 ![Hauler Fill Header](nexus_header.jpg)
 
-A C++ code mod for **Dirt Town** (`0.2.0`, build `5c25db8fe242`) using **Dirt Town Mod Loader 2.4.0+**. Smoothly fills hauler beds and attached wheel loader buckets with gravel, dirt, or any active material on your current site without overspill.
+A C++ code mod for **Dirt Town** (`0.2.0`, builds `3c3449b46d64` & `5c25db8fe242`) using **Dirt Town Mod Loader 4.0.0+**. Smoothly fills hauler beds and attached wheel loader buckets with gravel, dirt, or any active material on your current site without overspill.
 
 ---
 
@@ -24,14 +24,14 @@ A C++ code mod for **Dirt Town** (`0.2.0`, build `5c25db8fe242`) using **Dirt To
 
 ## Requirements
 
-- **Dirt Town** `0.2.0` (build `5c25db8fe242`)
-- **Dirt Town Mod Loader** `2.4.0+` (`version.dll` from [veilednet/DirtTownModLoader](https://github.com/veilednet/DirtTownModLoader))
+- **Dirt Town** `0.2.0` (builds `3c3449b46d64` / `5c25db8fe242`)
+- **Dirt Town Mod Loader** `4.0.0+` (`2.4.0+` on `5c25db8fe242`) (`version.dll` from [veilednet/DirtTownModLoader](https://github.com/veilednet/DirtTownModLoader))
 
 ---
 
 ## Installation (Players)
 
-1. Install **Dirt Town Mod Loader 2.4.0+** (`version.dll` placed next to `dirttown.exe` in your Dirt Town game folder).
+1. Install **Dirt Town Mod Loader 4.0.0+** (`version.dll` placed next to `dirttown.exe` in your Dirt Town game folder).
 2. Download `Hauler_Fill_v1.1.0.zip` and either:
    - Extract the `hauler_fill/` folder (containing `hauler_fill.dll` and `mod.toml`) into `...\Dirt Town\mods\hauler_fill\`, **or**
    - Place the `.zip` directly inside `...\Dirt Town\mods\`.

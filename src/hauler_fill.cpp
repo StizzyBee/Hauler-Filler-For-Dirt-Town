@@ -1,6 +1,6 @@
-// hauler_fill.cpp - Dirt Town Mod Loader 2.x code mod
+// hauler_fill.cpp - Dirt Town Mod Loader 4.x code mod
 // Spawns gravel, dirt, or any active site material cleanly into your hauler bed or wheel loader bucket.
-// Built for Dirt Town 0.2.0 (5c25db8fe242) with veilednet/DirtTownModLoader 2.4.0+.
+// Supports Dirt Town builds 5c25db8fe242 and 3c3449b46d64 with veilednet/DirtTownModLoader 4.0.0+.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -16,53 +16,90 @@
 #include <cstring>
 
 static const char* const MOD = "hauler_fill";
-static const char* const EXPECTED_GAME_ID = "5c25db8fe242";
 
-// Verified offsets & RVAs for Dirt Town 0.2.0 (build 5c25db8fe242, dirttown.exe 32,745,472 bytes)
+// Shared layout constants + per-build game offsets & RVAs
 namespace game_offsets {
 constexpr uintptr_t SITE_MATERIALS_VEC   = 0x31D8;   // std::vector<Material> (stride 0x170, GStr name at +0x00)
 constexpr size_t    MATERIAL_STRIDE      = 0x170;
 constexpr uintptr_t SITE_GRID_CTX_F0     = 0x3208;   // float grid context param 0
-constexpr uintptr_t SITE_GRID_CTX_F1     = 0x3278;   // float grid context param 1
-constexpr uintptr_t SITE_GRID_CTX_U2     = 0x327C;   // uint64_t grid context param 2 (covers +0x327C..+0x3283)
 
-constexpr uintptr_t SITE_GRAINS          = 0x4A70;   // inline Grains pool inside site
-constexpr uintptr_t SITE_GRAINS_LIVE_VEC = 0x4F38;   // std::vector<LiveGrain> (stride 0x30: float pos[3] at +0x00, int32 active at +0x1C)
 constexpr size_t    GRAIN_STRIDE         = 0x30;
 constexpr uintptr_t GRAIN_ACTIVE_OFFSET  = 0x1C;
-constexpr uintptr_t SITE_CONT_OWNERS_VEC = 0x11AF0;  // std::vector<ContainerOwner> (stride 0xC0)
 constexpr size_t    CONT_OWNER_STRIDE    = 0xC0;
 constexpr uintptr_t CONT_OWNER_MACHINE   = 0x90;     // uintptr_t Machine*
 constexpr uintptr_t CONT_OWNER_INDEX     = 0x98;     // int32_t container index
 
-constexpr uintptr_t SITE_MACHINES_VEC    = 0x15770;  // std::vector<Machine*>
 constexpr uintptr_t MACHINE_NAME_GSTR    = 0x08;     // GStr name inside Machine
-constexpr uintptr_t SITE_SEAT            = 0x15B5C;  // int32_t active seat machine index (<0 when none)
-constexpr uintptr_t SITE_CONTROL         = 0x15B60;  // int32_t control mode (2 == on foot)
-constexpr uintptr_t SITE_ATTACHMENTS_VEC = 0x159C0;  // std::vector<Attachment> (stride 0xF0)
 constexpr size_t    ATTACH_STRIDE        = 0xF0;
 constexpr uintptr_t ATTACH_NAME          = 0x20;     // GStr attachment name
 constexpr uintptr_t ATTACH_MACH_A        = 0x40;     // int32_t attached machine index
 constexpr uintptr_t ATTACH_MACH_B        = 0x44;     // int32_t carrier machine index
 constexpr uintptr_t ATTACH_CONTAINER     = 0x48;     // int32_t container index (<0 when none)
-constexpr uintptr_t ATT_CARRIER_MACHINE  = 0x11A0;   // uintptr_t carrier Machine* inside attached Machine
-constexpr uintptr_t SITE_CONTAINERS_VEC  = 0x16660;  // std::vector<Container> (stride 0x340)
 constexpr size_t    CONTAINER_STRIDE     = 0x340;
 constexpr uintptr_t CONT_CELLS_VEC       = 0x128;    // std::vector<Cell> (stride 0x20)
 constexpr size_t    CONT_CELL_STRIDE     = 0x20;
 constexpr uintptr_t CONT_CEIL_GRID_VEC   = 0x148;    // std::vector<float>
 constexpr uintptr_t CONT_ROOF_GRID_VEC   = 0x208;    // std::vector<float>
 
-constexpr uint32_t  RVA_GRAINS_SPAWN     = 0x12DC740; // bool __fastcall(void* grains, const float pos[3], const float vel[3], uint32_t matId)
-constexpr uint32_t  RVA_CONT_VOLUME_M3   = 0x318810;  // double __fastcall(const void* containerGrid)
-constexpr uint32_t  RVA_CONT_FOR_MACHINE = 0x111A050; // int32_t __fastcall(uintptr_t site, uint32_t machineIdx)
-constexpr uint32_t  RVA_CONT_SIMULATOR   = 0x111E8C0; // int32_t __fastcall(uintptr_t site, int32_t contIdx)
-constexpr uint32_t  RVA_FIND_ATTACHMENT  = 0xC51BE0;  // uintptr_t __fastcall(uintptr_t site, uintptr_t machinePtr)
-constexpr uint32_t  RVA_MAT_MASK40       = 0x5BD180;  // uint32_t __fastcall(const void* materialsVec)
-constexpr uint32_t  RVA_MAT_MASK48       = 0x5BD1F0;  // uint32_t __fastcall(const void* materialsVec)
-constexpr uint32_t  RVA_MAT_MASK50       = 0x5BD270;  // uint32_t __fastcall(const void* materialsVec)
-constexpr uint32_t  RVA_CONT_GRID_ADD    = 0x1A22D40; // bool __fastcall(void* grid, int32_t cellIdx, uint32_t matId, double vol, const void* ctx, uintptr_t site)
 constexpr double    GRAIN_VOLUME_M3      = 0.00125;
+}
+
+struct BuildProfile {
+    const char* gameId;
+    uintptr_t siteGridCtxF1;      // float grid context param 1
+    uintptr_t siteGridCtxU2;      // uint64_t grid context param 2
+    uintptr_t siteGrains;         // inline Grains pool inside site
+    uintptr_t siteGrainsLiveVec;  // std::vector<LiveGrain>
+    uintptr_t siteContOwnersVec;  // std::vector<ContainerOwner>
+    uintptr_t siteMachinesVec;    // std::vector<Machine*>
+    uintptr_t siteSeat;           // int32_t active seat machine index
+    uintptr_t siteControl;        // int32_t control mode
+    uintptr_t siteAttachmentsVec; // std::vector<Attachment>
+    uintptr_t attCarrierMachine;  // uintptr_t carrier Machine* inside Attachment record
+    uintptr_t siteContainersVec;  // std::vector<Container>
+
+    uint32_t rvaGrainsSpawn;
+    uint32_t rvaContVolumeM3;
+    uint32_t rvaContForMachine;
+    uint32_t rvaContSimulator;
+    uint32_t rvaFindAttachment;
+    uint32_t rvaMatMask40;
+    uint32_t rvaMatMask48;
+    uint32_t rvaMatMask50;
+    uint32_t rvaContGridAdd;
+};
+
+static const BuildProfile kBuildProfiles[] = {
+    {
+        "5c25db8fe242", // dirttown.exe 32,745,472 bytes
+        0x3278, 0x327C,
+        0x4A70, 0x4F38,
+        0x11AF0,
+        0x15770, 0x15B5C, 0x15B60, 0x159C0, 0x11A0,
+        0x16660,
+        0x12DC740, 0x318810, 0x111A050, 0x111E8C0, 0xC51BE0,
+        0x5BD180, 0x5BD1F0, 0x5BD270, 0x1A22D40
+    },
+    {
+        "3c3449b46d64", // dirttown.exe 33,298,944 bytes (staging2 / 27345207)
+        0x327C, 0x3280,
+        0x4A90, 0x4F58,
+        0x11490,
+        0x15110, 0x154EC, 0x154F0, 0x15350, 0x11C0,
+        0x16000,
+        0x1351700, 0x34B750, 0x1184E10, 0x1189680, 0xCB9D70,
+        0x61DDC0, 0x61DE30, 0x61DEB0, 0x1A9A940
+    }
+};
+
+static const BuildProfile* FindBuildProfile(const char* gameId) {
+    if (!gameId || !gameId[0]) return nullptr;
+    for (size_t i = 0; i < sizeof(kBuildProfiles) / sizeof(kBuildProfiles[0]); ++i) {
+        if (strcmp(gameId, kBuildProfiles[i].gameId) == 0) {
+            return &kBuildProfiles[i];
+        }
+    }
+    return nullptr;
 }
 
 #pragma pack(push, 1)
@@ -131,6 +168,7 @@ typedef uint32_t(__fastcall* MatMaskFn)(const void* materialsVec);
 typedef bool(__fastcall* ContGridAddFn)(void* containerGrid, int32_t cellIdx, uint32_t matId, double volM3, const void* ctx, uintptr_t site);
 
 static const MLApi* ml = nullptr;
+static const BuildProfile* g_build = &kBuildProfiles[0];
 static CRITICAL_SECTION g_lock;
 static bool g_lockInit = false;
 static bool g_buildSupported = false;
@@ -524,14 +562,14 @@ static void SehReadSiteAndContainer(
     out->contSimPlayer = -1;
     out->bucketNearbyGrains = -1;
     __try {
-        out->seatIdx = *(const int32_t*)(site + game_offsets::SITE_SEAT);
-        out->ctrlMode = *(const int32_t*)(site + game_offsets::SITE_CONTROL);
+        out->seatIdx = *(const int32_t*)(site + g_build->siteSeat);
+        out->ctrlMode = *(const int32_t*)(site + g_build->siteControl);
 
         // Resolve active seated Machine* (API pointer first, direct machines[seatIdx] fallback)
         uintptr_t machPtr = controlledMachine;
         if (!machPtr && out->seatIdx >= 0) {
-            uintptr_t mBegin = *(const uintptr_t*)(site + game_offsets::SITE_MACHINES_VEC);
-            uintptr_t mEnd   = *(const uintptr_t*)(site + game_offsets::SITE_MACHINES_VEC + 8);
+            uintptr_t mBegin = *(const uintptr_t*)(site + g_build->siteMachinesVec);
+            uintptr_t mEnd   = *(const uintptr_t*)(site + g_build->siteMachinesVec + 8);
             if (mBegin && mEnd > mBegin) {
                 size_t mCount = (size_t)(mEnd - mBegin) / sizeof(uintptr_t);
                 if ((size_t)out->seatIdx < mCount) {
@@ -547,7 +585,7 @@ static void SehReadSiteAndContainer(
                             out->machineName, sizeof(out->machineName));
         }
 
-        // On build 5c25db8fe242, SITE_CONTROL (+0x15B60) remains 2 while driving;
+        // SITE_CONTROL remains 2 while driving;
         // on-foot vs seated is indicated directly by the controlled machine name ("walker").
         out->onFoot = (!machPtr) || (out->seatIdx < 0) ||
                       IsMachineVariant(out->machineName, "walker") ||
@@ -583,14 +621,14 @@ static void SehReadSiteAndContainer(
 
         // Find owned hauler bed (vanilla or modded) or attached wheel-loader bucket container
         if ((vehicleKind != VK_NONE || checkAutoDetect) && machPtr && !out->onFoot) {
-            uintptr_t contBegin = *(const uintptr_t*)(site + game_offsets::SITE_CONTAINERS_VEC);
-            uintptr_t contEnd   = *(const uintptr_t*)(site + game_offsets::SITE_CONTAINERS_VEC + 8);
-            uintptr_t attBegin  = *(const uintptr_t*)(site + game_offsets::SITE_ATTACHMENTS_VEC);
-            uintptr_t attEnd    = *(const uintptr_t*)(site + game_offsets::SITE_ATTACHMENTS_VEC + 8);
-            uintptr_t mBegin    = *(const uintptr_t*)(site + game_offsets::SITE_MACHINES_VEC);
-            uintptr_t mEnd      = *(const uintptr_t*)(site + game_offsets::SITE_MACHINES_VEC + 8);
-            uintptr_t ownBegin  = *(const uintptr_t*)(site + game_offsets::SITE_CONT_OWNERS_VEC);
-            uintptr_t ownEnd    = *(const uintptr_t*)(site + game_offsets::SITE_CONT_OWNERS_VEC + 8);
+            uintptr_t contBegin = *(const uintptr_t*)(site + g_build->siteContainersVec);
+            uintptr_t contEnd   = *(const uintptr_t*)(site + g_build->siteContainersVec + 8);
+            uintptr_t attBegin  = *(const uintptr_t*)(site + g_build->siteAttachmentsVec);
+            uintptr_t attEnd    = *(const uintptr_t*)(site + g_build->siteAttachmentsVec + 8);
+            uintptr_t mBegin    = *(const uintptr_t*)(site + g_build->siteMachinesVec);
+            uintptr_t mEnd      = *(const uintptr_t*)(site + g_build->siteMachinesVec + 8);
+            uintptr_t ownBegin  = *(const uintptr_t*)(site + g_build->siteContOwnersVec);
+            uintptr_t ownEnd    = *(const uintptr_t*)(site + g_build->siteContOwnersVec + 8);
 
             size_t ownCount = 0;
             if (ownBegin && ownEnd > ownBegin && ((size_t)(ownEnd - ownBegin) % game_offsets::CONT_OWNER_STRIDE) == 0) {
@@ -618,7 +656,7 @@ static void SehReadSiteAndContainer(
                                     if (!m || m == machPtr) continue;
                                     uintptr_t att = g_findAttachment(site, m);
                                     if (!att) continue;
-                                    uintptr_t carrier = *(const uintptr_t*)(att + game_offsets::ATT_CARRIER_MACHINE);
+                                    uintptr_t carrier = *(const uintptr_t*)(att + g_build->attCarrierMachine);
                                     if (carrier != machPtr) continue;
 
                                     char candName[64];
@@ -722,7 +760,7 @@ static void SehReadSiteAndContainer(
                             // Check carried/attached sub-machines (e.g. hooklift tipper bed, dump trailer, or modded loader bucket)
                             if (foundIdx < 0 && g_findAttachment) {
                                 uintptr_t selfAtt = g_findAttachment(site, machPtr);
-                                uintptr_t selfCar = selfAtt ? *(const uintptr_t*)(selfAtt + game_offsets::ATT_CARRIER_MACHINE) : 0;
+                                uintptr_t selfCar = selfAtt ? *(const uintptr_t*)(selfAtt + g_build->attCarrierMachine) : 0;
                                 if (selfCar && selfCar != machPtr) {
                                     int32_t carIdx = FindMachineIndexByPtr(mBegin, mCount, selfCar);
                                     int32_t cIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, selfCar, carIdx);
@@ -740,7 +778,7 @@ static void SehReadSiteAndContainer(
                                     if (!m || m == machPtr) continue;
                                     uintptr_t att = g_findAttachment(site, m);
                                     if (!att) continue;
-                                    if (*(const uintptr_t*)(att + game_offsets::ATT_CARRIER_MACHINE) != machPtr) continue;
+                                    if (*(const uintptr_t*)(att + g_build->attCarrierMachine) != machPtr) continue;
 
                                     int32_t cIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, m, (int32_t)i);
                                     char candName[64];
@@ -869,8 +907,8 @@ static void SehReadSiteAndContainer(
                                         }
                                     }
                                 } else if (!hasGrid) {
-                                    uintptr_t gBegin = *(const uintptr_t*)(site + game_offsets::SITE_GRAINS_LIVE_VEC);
-                                    uintptr_t gEnd   = *(const uintptr_t*)(site + game_offsets::SITE_GRAINS_LIVE_VEC + 8);
+                                    uintptr_t gBegin = *(const uintptr_t*)(site + g_build->siteGrainsLiveVec);
+                                    uintptr_t gEnd   = *(const uintptr_t*)(site + g_build->siteGrainsLiveVec + 8);
                                     if (gBegin && gEnd >= gBegin) {
                                         size_t gBytes = (size_t)(gEnd - gBegin);
                                         if (gBytes % game_offsets::GRAIN_STRIDE == 0) {
@@ -935,7 +973,7 @@ static int SehSpawnGrainsBatch(
 
     int spawned = 0;
     __try {
-        void* grains = (void*)(site + game_offsets::SITE_GRAINS);
+        void* grains = (void*)(site + g_build->siteGrains);
         bool hasGrid = (c->cols_x > 0 && c->cols_z > 0);
         bool useObb = (!hasGrid && isfinite(c->half_x) && c->half_x > 0.05f && c->half_x < 10.0f &&
                                    isfinite(c->half_y) && c->half_y > 0.05f && c->half_y < 10.0f &&
@@ -1019,8 +1057,8 @@ static int SehFillGridBatch(
 
     int filledSteps = 0;
     __try {
-        uintptr_t contBegin = *(const uintptr_t*)(site + game_offsets::SITE_CONTAINERS_VEC);
-        uintptr_t contEnd   = *(const uintptr_t*)(site + game_offsets::SITE_CONTAINERS_VEC + 8);
+        uintptr_t contBegin = *(const uintptr_t*)(site + g_build->siteContainersVec);
+        uintptr_t contEnd   = *(const uintptr_t*)(site + g_build->siteContainersVec + 8);
         if (!contBegin || contEnd <= contBegin) return 0;
         size_t contBytes = (size_t)(contEnd - contBegin);
         if (contBytes % game_offsets::CONTAINER_STRIDE != 0) return 0;
@@ -1055,8 +1093,8 @@ static int SehFillGridBatch(
         ctx.mask48 = g_matMask48(matsVec);
         ctx.mask50 = g_matMask50(matsVec);
         ctx.f3208  = *(const float*)(site + game_offsets::SITE_GRID_CTX_F0);
-        ctx.f3278  = *(const float*)(site + game_offsets::SITE_GRID_CTX_F1);
-        ctx.u327C  = *(const uint64_t*)(site + game_offsets::SITE_GRID_CTX_U2);
+        ctx.f3278  = *(const float*)(site + g_build->siteGridCtxF1);
+        ctx.u327C  = *(const uint64_t*)(site + g_build->siteGridCtxU2);
 
         const float* ceilArr = (const float*)ceilBegin;
         const float* roofArr = (const float*)roofBegin;
@@ -1115,18 +1153,18 @@ static int SehFillGridBatch(
 
 static void SehLogLoaderDiag(uintptr_t site, uintptr_t loaderMachPtr, int32_t contIdx) {
     __try {
-        uintptr_t mBegin = *(const uintptr_t*)(site + game_offsets::SITE_MACHINES_VEC);
-        uintptr_t mEnd   = *(const uintptr_t*)(site + game_offsets::SITE_MACHINES_VEC + 8);
+        uintptr_t mBegin = *(const uintptr_t*)(site + g_build->siteMachinesVec);
+        uintptr_t mEnd   = *(const uintptr_t*)(site + g_build->siteMachinesVec + 8);
         size_t mCount = (mBegin && mEnd > mBegin) ? ((size_t)(mEnd - mBegin) / sizeof(uintptr_t)) : 0;
         if (mCount > 64) mCount = 64;
 
-        uintptr_t cBegin = *(const uintptr_t*)(site + game_offsets::SITE_CONTAINERS_VEC);
-        uintptr_t cEnd   = *(const uintptr_t*)(site + game_offsets::SITE_CONTAINERS_VEC + 8);
+        uintptr_t cBegin = *(const uintptr_t*)(site + g_build->siteContainersVec);
+        uintptr_t cEnd   = *(const uintptr_t*)(site + g_build->siteContainersVec + 8);
         size_t cCount = (cBegin && cEnd > cBegin && ((size_t)(cEnd - cBegin) % game_offsets::CONTAINER_STRIDE) == 0)
                         ? ((size_t)(cEnd - cBegin) / game_offsets::CONTAINER_STRIDE) : 0;
 
-        uintptr_t attBegin = *(const uintptr_t*)(site + game_offsets::SITE_ATTACHMENTS_VEC);
-        uintptr_t attEnd   = *(const uintptr_t*)(site + game_offsets::SITE_ATTACHMENTS_VEC + 8);
+        uintptr_t attBegin = *(const uintptr_t*)(site + g_build->siteAttachmentsVec);
+        uintptr_t attEnd   = *(const uintptr_t*)(site + g_build->siteAttachmentsVec + 8);
         size_t attCount = (attBegin && attEnd > attBegin && ((size_t)(attEnd - attBegin) % game_offsets::ATTACH_STRIDE) == 0)
                           ? ((size_t)(attEnd - attBegin) / game_offsets::ATTACH_STRIDE) : 0;
 
@@ -1147,7 +1185,7 @@ static void SehLogLoaderDiag(uintptr_t site, uintptr_t loaderMachPtr, int32_t co
             char nm[48] = {};
             CopyGStrBounded((const GStr*)(m + game_offsets::MACHINE_NAME_GSTR), nm, sizeof(nm));
             uintptr_t att = g_findAttachment ? g_findAttachment(site, m) : 0;
-            uintptr_t car = att ? *(const uintptr_t*)(att + game_offsets::ATT_CARRIER_MACHINE) : 0;
+            uintptr_t car = att ? *(const uintptr_t*)(att + g_build->attCarrierMachine) : 0;
             int32_t cfm = g_contForMachine ? g_contForMachine(site, (uint32_t)i) : -1;
             if (att || cfm >= 0 || IsBucketName(nm) || m == loaderMachPtr) {
                 ml->Log(MOD, "  m[%zu]=0x%llX '%s' att=0x%llX car=0x%llX cfm=%d",
@@ -1808,7 +1846,7 @@ static void OnFrame(uintptr_t site) {
         }
 
         if (!s.buildSupported || s.faulted) {
-            paper::Note(s.faulted ? "Spawner stopped due to memory guard fault." : "Unsupported game build (requires 0.2.0 5c25db8fe242).");
+            paper::Note(s.faulted ? "Spawner stopped due to memory guard fault." : "Unsupported game build (requires 5c25db8fe242 or 3c3449b46d64).");
             ImGui::End();
             return;
         }
@@ -1930,28 +1968,33 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID) {
         ml = MLBind();
         if (!ml) return TRUE;
 
-        g_buildSupported = (ml->version >= 3 && ml->engine && ml->game_id &&
-                            strcmp(ml->game_id, EXPECTED_GAME_ID) == 0 && ml->game != nullptr);
+        const BuildProfile* matched = (ml->version >= 3 && ml->engine && ml->game_id && ml->game != nullptr)
+                                      ? FindBuildProfile(ml->game_id)
+                                      : nullptr;
+        g_buildSupported = (matched != nullptr);
 
         if (g_buildSupported) {
-            g_grainsSpawn    = (GrainsSpawnFn)(ml->game + game_offsets::RVA_GRAINS_SPAWN);
-            g_contVolumeM3   = (ContVolumeM3Fn)(ml->game + game_offsets::RVA_CONT_VOLUME_M3);
-            g_contForMachine = (ContForMachineFn)(ml->game + game_offsets::RVA_CONT_FOR_MACHINE);
-            g_contSimulator  = (ContSimulatorFn)(ml->game + game_offsets::RVA_CONT_SIMULATOR);
-            g_findAttachment = (FindAttachmentFn)(ml->game + game_offsets::RVA_FIND_ATTACHMENT);
-            g_matMask40      = (MatMaskFn)(ml->game + game_offsets::RVA_MAT_MASK40);
-            g_matMask48      = (MatMaskFn)(ml->game + game_offsets::RVA_MAT_MASK48);
-            g_matMask50      = (MatMaskFn)(ml->game + game_offsets::RVA_MAT_MASK50);
-            g_contGridAdd    = (ContGridAddFn)(ml->game + game_offsets::RVA_CONT_GRID_ADD);
+            g_build          = matched;
+            g_grainsSpawn    = (GrainsSpawnFn)(ml->game + matched->rvaGrainsSpawn);
+            g_contVolumeM3   = (ContVolumeM3Fn)(ml->game + matched->rvaContVolumeM3);
+            g_contForMachine = (ContForMachineFn)(ml->game + matched->rvaContForMachine);
+            g_contSimulator  = (ContSimulatorFn)(ml->game + matched->rvaContSimulator);
+            g_findAttachment = (FindAttachmentFn)(ml->game + matched->rvaFindAttachment);
+            g_matMask40      = (MatMaskFn)(ml->game + matched->rvaMatMask40);
+            g_matMask48      = (MatMaskFn)(ml->game + matched->rvaMatMask48);
+            g_matMask50      = (MatMaskFn)(ml->game + matched->rvaMatMask50);
+            g_contGridAdd    = (ContGridAddFn)(ml->game + matched->rvaContGridAdd);
         } else {
-            ml->Log(MOD, "build mismatch or loader engine off (game_id='%s', expected '%s')",
-                    (ml->version >= 3 && ml->game_id) ? ml->game_id : "", EXPECTED_GAME_ID);
+            ml->Log(MOD, "build mismatch or loader engine off (game_id='%s', supported: 5c25db8fe242 / 3c3449b46d64)",
+                    (ml->version >= 3 && ml->game_id) ? ml->game_id : "");
         }
 
         LoadSettingsFromIni();
         bool okTick  = ml->Subscribe(MOD, ML_TICK, (void*)&OnTick) != 0;
         bool okFrame = ml->Subscribe(MOD, ML_FRAME, (void*)&OnFrame) != 0;
-        ml->Log(MOD, "loaded (buildSupported=%d, tick=%d, frame=%d)", (int)g_buildSupported, (int)okTick, (int)okFrame);
+        ml->Log(MOD, "loaded (game_id='%s', buildSupported=%d, tick=%d, frame=%d)",
+                (ml->version >= 3 && ml->game_id) ? ml->game_id : "",
+                (int)g_buildSupported, (int)okTick, (int)okFrame);
     } else if (why == DLL_PROCESS_DETACH) {
         if (g_lockInit) {
             DeleteCriticalSection(&g_lock);

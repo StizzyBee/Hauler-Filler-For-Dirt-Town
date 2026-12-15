@@ -2,7 +2,7 @@
 
 ![Hauler Fill Header](nexus_header.jpg)
 
-A C++ code mod for **Dirt Town** (`0.2.0`, builds `3c3449b46d64` & `5c25db8fe242`) using **Dirt Town Mod Loader 4.0.0+**. Smoothly fills hauler beds and attached wheel loader buckets with gravel, dirt, or any active material on your current site without overspill.
+A C++ code mod for **Dirt Town** (`0.2.0`, build `25c710534b58`, plus `3c3449b46d64` & `5c25db8fe242`) using **Dirt Town Resilient Mod Loader** (`4.1.0+`) or **Dirt Town Mod Loader** (`4.0.0+`). Smoothly fills hauler beds and attached wheel loader buckets (including quick-coupler attachments) with gravel, dirt, or any active material on your current site without overspill.
 
 ---
 
@@ -24,15 +24,15 @@ A C++ code mod for **Dirt Town** (`0.2.0`, builds `3c3449b46d64` & `5c25db8fe242
 
 ## Requirements
 
-- **Dirt Town** `0.2.0` (builds `3c3449b46d64` / `5c25db8fe242`)
-- **Dirt Town Mod Loader** `4.0.0+` (`2.4.0+` on `5c25db8fe242`) (`version.dll` from [veilednet/DirtTownModLoader](https://github.com/veilednet/DirtTownModLoader))
+- **Dirt Town** `0.2.0` (builds `25c710534b58` / `3c3449b46d64` / `5c25db8fe242`)
+- **Dirt Town Resilient Mod Loader** ([Nexus Mods #392](https://www.nexusmods.com/dirttown/mods/392)) or **Dirt Town Mod Loader** (`4.0.0+` / `2.4.0+`)
 
 ---
 
 ## Installation (Players)
 
-1. Install **Dirt Town Mod Loader 4.0.0+** (`version.dll` placed next to `dirttown.exe` in your Dirt Town game folder).
-2. Download `Hauler_Fill_v1.1.0.zip` and either:
+1. Install **Dirt Town Resilient Mod Loader** (or **Dirt Town Mod Loader 4.0.0+**) (`version.dll` placed next to `dirttown.exe` in your Dirt Town game folder).
+2. Download `Hauler_Fill_v1.2.1.zip` and either:
    - Extract the `hauler_fill/` folder (containing `hauler_fill.dll` and `mod.toml`) into `...\Dirt Town\mods\hauler_fill\`, **or**
    - Place the `.zip` directly inside `...\Dirt Town\mods\`.
 3. Launch Dirt Town, sit in a hauler or a wheel loader with a bucket attached, and press **`Insert`** or hold **`Delete`**.
@@ -46,12 +46,15 @@ Settings and keybinds are saved in `Dirt Town\mod_configs\hauler_fill.ini` (auto
 | Setting | Default | Description |
 | --- | --- | --- |
 | `toggle menu` | `Insert` | Opens or closes the Hauler Fill clipboard menu |
+| `alt toggle menu` | `RightShift` | Alternate key to open or close the clipboard menu |
 | `hold pour` | `Delete` | Hold to pour the selected material into the bed or bucket |
 | `next material` | `F7` | Cycles through active site materials |
 | `default material` | `gravel` | Preferred material selected when a site loads |
 | `spawn height` | `0.02` | Drop height in metres (`0.00` to `1.50`) |
 | `grains per tick` | `30` | Grains poured per tick (`5` to `120`; loader buckets cap at `4`) |
 | `target fill pct` | `85` | Auto-stop fill percentage (`10` to `100`) |
+| `spawn safety` | `true` | Enforce tilt and overspill/stall auto-stop guards |
+| `toggle safety` | `none` | Optional hotkey to toggle Spawn Safety ON or OFF |
 
 ---
 
@@ -97,5 +100,6 @@ dirt_town_hauler_fill/
 
 ## Credits
 
-- **veilednet** — [DirtTownModLoader](https://github.com/veilednet/DirtTownModLoader) (`version.dll`), the Mod Loader API, and `paper.h`
+- **StizzyBee** — [Dirt Town Resilient Mod Loader](https://www.nexusmods.com/dirttown/mods/392)
+- **veilednet** — Mod Loader C API specification & `paper.h`
 - **ocornut** — [Dear ImGui](https://github.com/ocornut/imgui)

@@ -1,11 +1,11 @@
 # Hauler Fill: spawn gravel, dirt, or any site material into your hauler bed or wheel loader bucket.
 # Installed as Dirt Town\mods\hauler_fill\ (hauler_fill.dll + mod.toml).
 name = "Hauler Fill"
-version = "1.1.0"
+version = "1.2.1"
 author = "yep"
 description = "Spawns gravel, dirt, or any active site material cleanly into your hauler bed or wheel loader bucket."
 loader = "2.4.0"
-game = ["5c25db8fe242", "3c3449b46d64"]
+game = ["5c25db8fe242", "3c3449b46d64", "25c710534b58"]
 enabled = true
 needs = ["hauler_fill.dll"]
 events = ["tick", "frame"]
@@ -13,7 +13,12 @@ events = ["tick", "frame"]
 [[setting]]
 name = "toggle menu"
 default = "Insert"
-help = "Opens or closes the Hauler Fill clipboard menu."
+help = "Primary key to open or close the Hauler Fill clipboard menu."
+
+[[setting]]
+name = "alt toggle menu"
+default = "RightShift"
+help = "Alternate key to open or close the Hauler Fill clipboard menu (for 60%/70% keyboards)."
 
 [[setting]]
 name = "hold pour"
@@ -44,3 +49,13 @@ help = "Grains poured per simulation tick (5 to 120; loader buckets auto-cap low
 name = "target fill pct"
 default = "85"
 help = "Stop-pour target fill percentage to prevent overspill (10 to 100%)."
+
+[[setting]]
+name = "spawn safety"
+default = "true"
+help = "Enforce level/tilt check and overspill/stall auto-stop. Set false to pour at any angle or fill level."
+
+[[setting]]
+name = "toggle safety"
+default = "none"
+help = "Optional hotkey to toggle Spawn Safety ON or OFF while in-game."

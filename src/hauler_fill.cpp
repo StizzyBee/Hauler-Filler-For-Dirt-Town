@@ -1,6 +1,6 @@
 // hauler_fill.cpp - Dirt Town Mod Loader 4.x code mod
 // Spawns gravel, dirt, or any active site material cleanly into your hauler bed or wheel loader bucket.
-// Supports Dirt Town builds 5c25db8fe242 and 3c3449b46d64 with veilednet/DirtTownModLoader 4.0.0+.
+// Supports Dirt Town builds 5c25db8fe242, 3c3449b46d64, and 25c710534b58 with veilednet/DirtTownModLoader 4.0.0+.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -36,6 +36,11 @@ constexpr uintptr_t ATTACH_MACH_A        = 0x40;     // int32_t attached machine
 constexpr uintptr_t ATTACH_MACH_B        = 0x44;     // int32_t carrier machine index
 constexpr uintptr_t ATTACH_CONTAINER     = 0x48;     // int32_t container index (<0 when none)
 constexpr size_t    CONTAINER_STRIDE     = 0x340;
+constexpr uintptr_t MACHINE_CARRIER_PTR  = 0x0FE8;   // uintptr_t carrier Machine* on attached machines/buckets
+constexpr uintptr_t MACHINE_COUPLER_PTR  = 0x1A18;   // coupler/boom subobject pointer (+0x120 / +0x128 children)
+constexpr uintptr_t COUPLER_ATTACHED_A   = 0x0120;
+constexpr uintptr_t COUPLER_ATTACHED_B   = 0x0128;
+constexpr uintptr_t MACHINE_DIRECT_ATT   = 0x1A20;   // direct attached child Machine*
 constexpr uintptr_t CONT_CELLS_VEC       = 0x128;    // std::vector<Cell> (stride 0x20)
 constexpr size_t    CONT_CELL_STRIDE     = 0x20;
 constexpr uintptr_t CONT_CEIL_GRID_VEC   = 0x148;    // std::vector<float>
@@ -55,14 +60,12 @@ struct BuildProfile {
     uintptr_t siteSeat;           // int32_t active seat machine index
     uintptr_t siteControl;        // int32_t control mode
     uintptr_t siteAttachmentsVec; // std::vector<Attachment>
-    uintptr_t attCarrierMachine;  // uintptr_t carrier Machine* inside Attachment record
     uintptr_t siteContainersVec;  // std::vector<Container>
 
     uint32_t rvaGrainsSpawn;
     uint32_t rvaContVolumeM3;
     uint32_t rvaContForMachine;
     uint32_t rvaContSimulator;
-    uint32_t rvaFindAttachment;
     uint32_t rvaMatMask40;
     uint32_t rvaMatMask48;
     uint32_t rvaMatMask50;
@@ -75,9 +78,9 @@ static const BuildProfile kBuildProfiles[] = {
         0x3278, 0x327C,
         0x4A70, 0x4F38,
         0x11AF0,
-        0x15770, 0x15B5C, 0x15B60, 0x159C0, 0x11A0,
+        0x15770, 0x15B5C, 0x15B60, 0x159C0,
         0x16660,
-        0x12DC740, 0x318810, 0x111A050, 0x111E8C0, 0xC51BE0,
+        0x12DC740, 0x318810, 0x111A050, 0x111E8C0,
         0x5BD180, 0x5BD1F0, 0x5BD270, 0x1A22D40
     },
     {
@@ -85,10 +88,20 @@ static const BuildProfile kBuildProfiles[] = {
         0x327C, 0x3280,
         0x4A90, 0x4F58,
         0x11490,
-        0x15110, 0x154EC, 0x154F0, 0x15350, 0x11C0,
+        0x15110, 0x154EC, 0x154F0, 0x15350,
         0x16000,
-        0x1351700, 0x34B750, 0x1184E10, 0x1189680, 0xCB9D70,
+        0x1351700, 0x34B750, 0x1184E10, 0x1189680,
         0x61DDC0, 0x61DE30, 0x61DEB0, 0x1A9A940
+    },
+    {
+        "25c710534b58", // dirttown.exe 33,303,552 bytes (Steam 27366926)
+        0x327C, 0x3280,
+        0x4A90, 0x4F58,
+        0x11490,
+        0x15110, 0x154EC, 0x154F0, 0x15350,
+        0x16000,
+        0x1352280, 0x34B750, 0x1184E50, 0x11896C0,
+        0x61DDC0, 0x61DE30, 0x61DEB0, 0x1A9B500
     }
 };
 
@@ -163,7 +176,6 @@ typedef bool(__fastcall* GrainsSpawnFn)(void* grains, const float pos[3], const 
 typedef double(__fastcall* ContVolumeM3Fn)(const void* containerGrid);
 typedef int32_t(__fastcall* ContForMachineFn)(uintptr_t site, uint32_t machineIdx);
 typedef int32_t(__fastcall* ContSimulatorFn)(uintptr_t site, int32_t contIdx);
-typedef uintptr_t(__fastcall* FindAttachmentFn)(uintptr_t site, uintptr_t machinePtr);
 typedef uint32_t(__fastcall* MatMaskFn)(const void* materialsVec);
 typedef bool(__fastcall* ContGridAddFn)(void* containerGrid, int32_t cellIdx, uint32_t matId, double volM3, const void* ctx, uintptr_t site);
 
@@ -177,7 +189,6 @@ static GrainsSpawnFn g_grainsSpawn = nullptr;
 static ContVolumeM3Fn g_contVolumeM3 = nullptr;
 static ContForMachineFn g_contForMachine = nullptr;
 static ContSimulatorFn g_contSimulator = nullptr;
-static FindAttachmentFn g_findAttachment = nullptr;
 static MatMaskFn g_matMask40 = nullptr;
 static MatMaskFn g_matMask48 = nullptr;
 static MatMaskFn g_matMask50 = nullptr;
@@ -234,6 +245,7 @@ struct UiSnapshot {
     float spawnHeight;
     int grainsPerTick;
     int targetFillPct;
+    bool spawnSafety;
 };
 
 // Shared state protected by g_lock (accessed by OnTick and OnFrame)
@@ -260,14 +272,160 @@ static std::atomic<bool> g_reqSaveSettings{ false };
 static std::atomic<float> g_pendingSpawnHeight{ 0.02f };
 static std::atomic<int>   g_pendingGrainsPerTick{ 30 };
 static std::atomic<int>   g_pendingTargetFillPct{ 85 };
+static std::atomic<bool>  g_pendingSpawnSafety{ true };
 
 // Frame UI local state
 static std::atomic<bool> g_menuOpen{ false };
 static std::atomic<bool> g_syncSlidersNextFrame{ true };
+static std::atomic<int>  g_rebindSlot{ -1 };
+static std::atomic<ULONGLONG> g_suppressHotkeysUntilMs{ 0 };
+static std::atomic<bool> g_reqReloadSettings{ false };
 static bool g_mouseFreed = false; // Accessed only on ML_FRAME thread
 static ULONGLONG g_cardUntil = 0;
 static ULONGLONG g_lastRefuseToastMs = 0;
+static ULONGLONG g_lastSettingsPollMs = 0;
 static uint32_t g_rngState = 0x13579BDFu;
+
+// ============================================================================
+// Custom hotkey parser, detector, and in-game rebinding (60%/70%/full-size)
+// ============================================================================
+
+enum HotkeySlot : int {
+    HK_TOGGLE_MENU = 0,
+    HK_ALT_TOGGLE_MENU = 1,
+    HK_HOLD_POUR = 2,
+    HK_NEXT_MATERIAL = 3,
+    HK_TOGGLE_SAFETY = 4,
+    HK_COUNT = 5
+};
+
+enum : uint8_t { HK_MOD_CTRL = 1, HK_MOD_ALT = 2, HK_MOD_SHIFT = 4 };
+
+struct CustomHotkeyOne {
+    uint16_t vk;
+    uint8_t  mods;
+};
+
+struct CustomHotkey {
+    int n;
+    CustomHotkeyOne k[4];
+};
+
+struct HotkeySlotDef {
+    const char* settingName;
+    const char* uiLabel;
+    const char* defaultVal;
+    const char* preset60Val;
+};
+
+static const HotkeySlotDef kHotkeyDefs[HK_COUNT] = {
+    { "toggle menu",     "Open Menu",     "Insert",     "Insert" },
+    { "alt toggle menu", "Alt Open Key",  "RightShift", "RightShift" },
+    { "hold pour",       "Hold to Pour",  "Delete",     "\\" },
+    { "next material",   "Next Material", "F7",         "]" },
+    { "toggle safety",   "Safety Toggle", "none",       "none" },
+};
+
+struct KeyNameEntry {
+    const char* alias;
+    uint16_t    vk;
+    const char* canonical;
+    const char* chip;
+};
+
+static const KeyNameEntry kKeyTable[] = {
+    { "insert",      VK_INSERT,   "Insert",      "Ins" },
+    { "ins",         VK_INSERT,   "Insert",      "Ins" },
+    { "delete",      VK_DELETE,   "Delete",      "Del" },
+    { "del",         VK_DELETE,   "Delete",      "Del" },
+    { "home",        VK_HOME,     "Home",        "Home" },
+    { "end",         VK_END,      "End",         "End" },
+    { "pageup",      VK_PRIOR,    "PageUp",      "PgUp" },
+    { "pgup",        VK_PRIOR,    "PageUp",      "PgUp" },
+    { "pagedown",    VK_NEXT,     "PageDown",    "PgDn" },
+    { "pgdn",        VK_NEXT,     "PageDown",    "PgDn" },
+    { "pgdown",      VK_NEXT,     "PageDown",    "PgDn" },
+    { "up",          VK_UP,       "Up",          "Up" },
+    { "down",        VK_DOWN,     "Down",        "Down" },
+    { "left",        VK_LEFT,     "Left",        "Left" },
+    { "right",       VK_RIGHT,    "Right",       "Right" },
+    { "space",       VK_SPACE,    "Space",       "Space" },
+    { "spacebar",    VK_SPACE,    "Space",       "Space" },
+    { "tab",         VK_TAB,      "Tab",         "Tab" },
+    { "enter",       VK_RETURN,   "Enter",       "Enter" },
+    { "return",      VK_RETURN,   "Enter",       "Enter" },
+    { "backspace",   VK_BACK,     "Backspace",   "Bksp" },
+    { "bksp",        VK_BACK,     "Backspace",   "Bksp" },
+    { "capslock",    VK_CAPITAL,  "CapsLock",    "Caps" },
+    { "caps",        VK_CAPITAL,  "CapsLock",    "Caps" },
+    { "pause",       VK_PAUSE,    "Pause",       "Pause" },
+    { "scrolllock",  VK_SCROLL,   "ScrollLock",  "ScrLk" },
+    { "scrlk",       VK_SCROLL,   "ScrollLock",  "ScrLk" },
+    { "printscreen", VK_SNAPSHOT, "PrintScreen", "PrtSc" },
+    { "prtsc",       VK_SNAPSHOT, "PrintScreen", "PrtSc" },
+    { "menu",        VK_APPS,     "Menu",        "Menu" },
+    { "apps",        VK_APPS,     "Menu",        "Menu" },
+
+    { "rightshift",  VK_RSHIFT,   "RightShift",  "RShift" },
+    { "rshift",      VK_RSHIFT,   "RightShift",  "RShift" },
+    { "leftshift",   VK_LSHIFT,   "LeftShift",   "LShift" },
+    { "lshift",      VK_LSHIFT,   "LeftShift",   "LShift" },
+    { "rightctrl",   VK_RCONTROL, "RightCtrl",   "RCtrl" },
+    { "rctrl",       VK_RCONTROL, "RightCtrl",   "RCtrl" },
+    { "rightcontrol",VK_RCONTROL, "RightCtrl",   "RCtrl" },
+    { "leftctrl",    VK_LCONTROL, "LeftCtrl",    "LCtrl" },
+    { "lctrl",       VK_LCONTROL, "LeftCtrl",    "LCtrl" },
+    { "leftcontrol", VK_LCONTROL, "LeftCtrl",    "LCtrl" },
+    { "rightalt",    VK_RMENU,    "RightAlt",    "RAlt" },
+    { "ralt",        VK_RMENU,    "RightAlt",    "RAlt" },
+    { "leftalt",     VK_LMENU,    "LeftAlt",     "LAlt" },
+    { "lalt",        VK_LMENU,    "LeftAlt",     "LAlt" },
+
+    { "mouse3",      VK_MBUTTON,  "Mouse3",      "Mouse3" },
+    { "middlemouse", VK_MBUTTON,  "Mouse3",      "Mouse3" },
+    { "mouse4",      VK_XBUTTON1, "Mouse4",      "Mouse4" },
+    { "mouse5",      VK_XBUTTON2, "Mouse5",      "Mouse5" },
+
+    { "numpadplus",  VK_ADD,      "NumpadPlus",  "Num+" },
+    { "numpadminus", VK_SUBTRACT, "NumpadMinus", "Num-" },
+    { "numpadstar",  VK_MULTIPLY, "NumpadStar",  "Num*" },
+    { "numpadslash", VK_DIVIDE,   "NumpadSlash", "Num/" },
+    { "numpaddot",   VK_DECIMAL,  "NumpadDot",   "Num." },
+
+    { ";",           VK_OEM_1,      ";",         ";" },
+    { "semicolon",   VK_OEM_1,      ";",         ";" },
+    { "/",           VK_OEM_2,      "/",         "/" },
+    { "slash",       VK_OEM_2,      "/",         "/" },
+    { "`",           VK_OEM_3,      "`",         "`" },
+    { "grave",       VK_OEM_3,      "`",         "`" },
+    { "tilde",       VK_OEM_3,      "`",         "`" },
+    { "[",           VK_OEM_4,      "[",         "[" },
+    { "lbracket",    VK_OEM_4,      "[",         "[" },
+    { "\\",          VK_OEM_5,      "\\",        "\\" },
+    { "backslash",   VK_OEM_5,      "\\",        "\\" },
+    { "]",           VK_OEM_6,      "]",         "]" },
+    { "rbracket",    VK_OEM_6,      "]",         "]" },
+    { "'",           VK_OEM_7,      "'",         "'" },
+    { "quote",       VK_OEM_7,      "'",         "'" },
+    { ",",           VK_OEM_COMMA,  ",",         "," },
+    { "comma",       VK_OEM_COMMA,  ",",         "," },
+    { ".",           VK_OEM_PERIOD, ".",         "." },
+    { "period",      VK_OEM_PERIOD, ".",         "." },
+    { "-",           VK_OEM_MINUS,  "-",         "-" },
+    { "minus",       VK_OEM_MINUS,  "-",         "-" },
+    { "=",           VK_OEM_PLUS,   "=",         "=" },
+    { "equals",      VK_OEM_PLUS,   "=",         "=" },
+};
+
+struct HotkeyRuntime {
+    CustomHotkey hotkey;
+    char         raw[64];
+    char         display[64];
+    char         chip[24];
+    bool         wasDown;
+};
+
+static HotkeyRuntime g_hotkeys[HK_COUNT] = {};
 
 static float Rand01() {
     uint32_t x = g_rngState;
@@ -411,6 +569,287 @@ static void ToastDebounced(const char* msg, ULONGLONG cooldownMs = 1500) {
     }
 }
 
+static bool IsGameWindowForeground() {
+    DWORD pid = 0;
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    GetWindowThreadProcessId(fg, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+static char ToLowerAscii(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+static char ToUpperAscii(char c) {
+    return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+}
+
+static bool IsDigitAscii(char c) {
+    return c >= '0' && c <= '9';
+}
+
+static bool IsAlnumAscii(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || IsDigitAscii(c);
+}
+
+static void FormatVkToken(uint16_t vk, bool shortChip, char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    out[0] = 0;
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        snprintf(out, outSize, "F%u", (unsigned)(vk - VK_F1 + 1));
+        return;
+    }
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        snprintf(out, outSize, shortChip ? "Num%u" : "Numpad%u", (unsigned)(vk - VK_NUMPAD0));
+        return;
+    }
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+        snprintf(out, outSize, "%c", (char)vk);
+        return;
+    }
+    for (size_t i = 0; i < sizeof(kKeyTable) / sizeof(kKeyTable[0]); ++i) {
+        if (kKeyTable[i].vk == vk) {
+            snprintf(out, outSize, "%s", shortChip ? kKeyTable[i].chip : kKeyTable[i].canonical);
+            return;
+        }
+    }
+}
+
+static void FormatSingleHotkey(uint16_t vk, uint8_t mods, bool shortChip, char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    out[0] = 0;
+    if (!vk) return;
+    char keyTok[24] = {};
+    FormatVkToken(vk, shortChip, keyTok, sizeof(keyTok));
+    if (!keyTok[0]) return;
+    snprintf(out, outSize, "%s%s%s%s",
+             (mods & HK_MOD_CTRL) ? "Ctrl+" : "",
+             (mods & HK_MOD_ALT) ? "Alt+" : "",
+             (mods & HK_MOD_SHIFT) ? "Shift+" : "",
+             keyTok);
+}
+
+static void FormatHotkeyStrings(const CustomHotkey& h, char* displayOut, size_t displaySize, char* chipOut, size_t chipSize) {
+    if (displayOut && displaySize > 0) displayOut[0] = 0;
+    if (chipOut && chipSize > 0) chipOut[0] = 0;
+    if (h.n <= 0) {
+        if (displayOut && displaySize > 0) snprintf(displayOut, displaySize, "None");
+        return;
+    }
+    if (chipOut && chipSize > 0) {
+        FormatSingleHotkey(h.k[0].vk, h.k[0].mods, true, chipOut, chipSize);
+    }
+    if (displayOut && displaySize > 0) {
+        size_t pos = 0;
+        for (int i = 0; i < h.n; ++i) {
+            char part[32] = {};
+            FormatSingleHotkey(h.k[i].vk, h.k[i].mods, false, part, sizeof(part));
+            if (!part[0]) continue;
+            if (pos > 0 && pos + 3 < displaySize) {
+                int w = snprintf(displayOut + pos, displaySize - pos, " / ");
+                if (w > 0) pos += (size_t)w;
+            }
+            if (pos + 1 < displaySize) {
+                int w = snprintf(displayOut + pos, displaySize - pos, "%s", part);
+                if (w > 0) pos += (size_t)w;
+            }
+        }
+        if (displayOut[0] == 0) snprintf(displayOut, displaySize, "None");
+    }
+}
+
+static bool ParseSingleHotkeyToken(const char* token, CustomHotkeyOne* out) {
+    if (!token || !token[0] || !out) return false;
+    *out = {};
+
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s", token);
+    char* rest = buf;
+
+    for (;;) {
+        char* plus = strchr(rest, '+');
+        if (!plus || !plus[1]) break;
+        *plus = 0;
+        if (strcmp(rest, "ctrl") == 0 || strcmp(rest, "control") == 0) out->mods |= HK_MOD_CTRL;
+        else if (strcmp(rest, "alt") == 0) out->mods |= HK_MOD_ALT;
+        else if (strcmp(rest, "shift") == 0) out->mods |= HK_MOD_SHIFT;
+        else return false;
+        rest = plus + 1;
+    }
+
+    // Strip optional "arrow" suffix/prefix ("uparrow", "arrowup")
+    char* arrow = strstr(rest, "arrow");
+    if (arrow && strlen(rest) > 5) {
+        memmove(arrow, arrow + 5, strlen(arrow + 5) + 1);
+    }
+
+    size_t len = strlen(rest);
+    if (len == 1 && IsAlnumAscii(rest[0])) {
+        out->vk = (uint16_t)(uint8_t)ToUpperAscii(rest[0]);
+        return true;
+    }
+    if (len >= 2 && rest[0] == 'f' && IsDigitAscii(rest[1])) {
+        bool allDigits = true;
+        for (size_t i = 1; i < len; ++i) {
+            if (!IsDigitAscii(rest[i])) { allDigits = false; break; }
+        }
+        if (allDigits) {
+            int f = atoi(rest + 1);
+            if (f >= 1 && f <= 24) {
+                out->vk = (uint16_t)(VK_F1 + f - 1);
+                return true;
+            }
+        }
+        return false;
+    }
+    if (strncmp(rest, "numpad", 6) == 0 && len == 7 && IsDigitAscii(rest[6])) {
+        out->vk = (uint16_t)(VK_NUMPAD0 + (rest[6] - '0'));
+        return true;
+    }
+    if (strncmp(rest, "num", 3) == 0 && len == 4 && IsDigitAscii(rest[3])) {
+        out->vk = (uint16_t)(VK_NUMPAD0 + (rest[3] - '0'));
+        return true;
+    }
+    for (size_t i = 0; i < sizeof(kKeyTable) / sizeof(kKeyTable[0]); ++i) {
+        if (strcmp(rest, kKeyTable[i].alias) == 0) {
+            out->vk = kKeyTable[i].vk;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ParseHotkeyString(const char* text, CustomHotkey* out) {
+    if (!out) return false;
+    *out = {};
+    if (!text) return false;
+
+    char low[128] = {};
+    size_t j = 0;
+    for (const char* p = text; *p && j + 1 < sizeof(low); ++p) {
+        low[j++] = ToLowerAscii(*p);
+    }
+    low[j] = 0;
+
+    // Trim leading/trailing whitespace
+    char* s = low;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+    size_t slen = strlen(s);
+    while (slen > 0 && (s[slen - 1] == ' ' || s[slen - 1] == '\t' || s[slen - 1] == '\r' || s[slen - 1] == '\n')) {
+        s[--slen] = 0;
+    }
+    if (!s[0]) return false;
+    if (strcmp(s, "none") == 0 || strcmp(s, "off") == 0 || strcmp(s, "nothing") == 0) {
+        return true;
+    }
+
+    char cur[64] = {};
+    size_t curLen = 0;
+    char word[64] = {};
+    size_t wordLen = 0;
+
+    auto flushWord = [&]() -> bool {
+        if (wordLen == 0) return true;
+        word[wordLen] = 0;
+        if (strcmp(word, "or") == 0) {
+            if (curLen == 0) return false;
+            cur[curLen] = 0;
+            if (out->n < 4) {
+                if (!ParseSingleHotkeyToken(cur, &out->k[out->n])) return false;
+                out->n++;
+            }
+            curLen = 0;
+        } else {
+            if (curLen + wordLen < sizeof(cur)) {
+                memcpy(cur + curLen, word, wordLen);
+                curLen += wordLen;
+            }
+        }
+        wordLen = 0;
+        return true;
+    };
+
+    for (size_t i = 0; i < slen; ++i) {
+        char c = s[i];
+        if (c == ' ' || c == '\t') {
+            if (!flushWord()) return false;
+        } else {
+            if (wordLen + 1 < sizeof(word)) word[wordLen++] = c;
+        }
+    }
+    if (!flushWord()) return false;
+    if (curLen == 0) return false;
+    cur[curLen] = 0;
+    if (out->n < 4) {
+        if (!ParseSingleHotkeyToken(cur, &out->k[out->n])) return false;
+        out->n++;
+    }
+    return out->n > 0;
+}
+
+static bool IsHotkeyDownRaw(const CustomHotkey& h) {
+    if (h.n <= 0 || !IsGameWindowForeground()) return false;
+    bool ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool alt   = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+
+    for (int i = 0; i < h.n; ++i) {
+        const CustomHotkeyOne& o = h.k[i];
+        bool isShiftVk = (o.vk == VK_LSHIFT || o.vk == VK_RSHIFT || o.vk == VK_SHIFT);
+        bool isCtrlVk  = (o.vk == VK_LCONTROL || o.vk == VK_RCONTROL || o.vk == VK_CONTROL);
+        bool isAltVk   = (o.vk == VK_LMENU || o.vk == VK_RMENU || o.vk == VK_MENU);
+
+        bool ctrlOk  = isCtrlVk  ? true : ((o.mods & HK_MOD_CTRL)  ? ctrl  : !ctrl);
+        bool altOk   = isAltVk   ? true : ((o.mods & HK_MOD_ALT)   ? alt   : !alt);
+        bool shiftOk = isShiftVk ? true : ((o.mods & HK_MOD_SHIFT) ? shift : true);
+
+        if (!ctrlOk || !altOk || !shiftOk) continue;
+        if ((GetAsyncKeyState(o.vk) & 0x8000) != 0) return true;
+    }
+    return false;
+}
+
+static bool IsModKeyVk(uint16_t vk) {
+    return vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_SHIFT ||
+           vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_CONTROL ||
+           vk == VK_LMENU || vk == VK_RMENU || vk == VK_MENU;
+}
+
+static bool IsBindableNonModVk(uint16_t vk) {
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return true;
+    if (vk >= VK_F1 && vk <= VK_F24) return true;
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return true;
+    for (size_t i = 0; i < sizeof(kKeyTable) / sizeof(kKeyTable[0]); ++i) {
+        if (kKeyTable[i].vk == vk && !IsModKeyVk(vk)) return true;
+    }
+    return false;
+}
+
+static void ApplyHotkeyValueLocked(int slot, const char* valueStr) {
+    if (slot < 0 || slot >= HK_COUNT) return;
+    const char* src = (valueStr && valueStr[0]) ? valueStr : kHotkeyDefs[slot].defaultVal;
+    CustomHotkey parsed = {};
+    if (!ParseHotkeyString(src, &parsed)) {
+        src = kHotkeyDefs[slot].defaultVal;
+        ParseHotkeyString(src, &parsed);
+    }
+    g_hotkeys[slot].hotkey = parsed;
+    snprintf(g_hotkeys[slot].raw, sizeof(g_hotkeys[slot].raw), "%s", src);
+    FormatHotkeyStrings(parsed, g_hotkeys[slot].display, sizeof(g_hotkeys[slot].display),
+                        g_hotkeys[slot].chip, sizeof(g_hotkeys[slot].chip));
+}
+
+static void SaveHotkeyBinding(int slot, const char* iniValue) {
+    if (slot < 0 || slot >= HK_COUNT) return;
+    ml->SetSetting(MOD, kHotkeyDefs[slot].settingName, iniValue);
+    EnterCriticalSection(&g_lock);
+    ApplyHotkeyValueLocked(slot, iniValue);
+    g_hotkeys[slot].wasDown = false;
+    LeaveCriticalSection(&g_lock);
+    g_reqReloadSettings.store(true);
+}
+
 static void LoadSettingsFromIni() {
     char buf[64] = {};
     if (ml->Setting(MOD, "default material", buf, sizeof(buf)) > 0 && buf[0]) {
@@ -429,6 +868,24 @@ static void LoadSettingsFromIni() {
         int v = atoi(buf);
         if (v > 0) g_pendingTargetFillPct.store(ClampInt(v, MIN_TARGET_PCT, MAX_TARGET_PCT));
     }
+    if (ml->Setting(MOD, "spawn safety", buf, sizeof(buf)) > 0 && buf[0]) {
+        bool off = (_stricmp(buf, "false") == 0 || strcmp(buf, "0") == 0 ||
+                    _stricmp(buf, "no") == 0 || _stricmp(buf, "off") == 0);
+        g_pendingSpawnSafety.store(!off);
+    }
+
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < HK_COUNT; ++i) {
+        char hkBuf[64] = {};
+        if (ml->Setting(MOD, kHotkeyDefs[i].settingName, hkBuf, sizeof(hkBuf)) > 0 && hkBuf[0]) {
+            ApplyHotkeyValueLocked(i, hkBuf);
+        } else {
+            ApplyHotkeyValueLocked(i, kHotkeyDefs[i].defaultVal);
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+
+    g_lastSettingsPollMs = GetTickCount64();
     g_settingsLoaded = true;
 }
 
@@ -513,14 +970,100 @@ static int32_t FindOwnedContainerIdx(
     return -1;
 }
 
-static int32_t FindMachineIndexByPtr(uintptr_t mBegin, size_t mCount, uintptr_t machPtr) {
-    if (!mBegin || !machPtr) return -1;
+static bool IsPlausiblePtr(uintptr_t p) {
+    return p >= 0x10000ULL && p < 0x7FFFFFFFFFFFULL && (p & 0x7ULL) == 0;
+}
+
+static void AddMachineToTreeIfPresent(
+    uintptr_t candPtr,
+    uintptr_t mBegin,
+    size_t    mCount,
+    uintptr_t* treeMachs,
+    int32_t*   treeIndices,
+    int*       ioTreeCount,
+    int        maxTree
+) {
+    if (!IsPlausiblePtr(candPtr) || !mBegin || !ioTreeCount || *ioTreeCount >= maxTree) return;
+    for (int t = 0; t < *ioTreeCount; ++t) {
+        if (treeMachs[t] == candPtr) return;
+    }
     for (size_t i = 0; i < mCount; ++i) {
-        if (*(const uintptr_t*)(mBegin + i * sizeof(uintptr_t)) == machPtr) {
-            return (int32_t)i;
+        uintptr_t m = *(const uintptr_t*)(mBegin + i * sizeof(uintptr_t));
+        if (m == candPtr) {
+            int n = *ioTreeCount;
+            treeMachs[n] = m;
+            treeIndices[n] = (int32_t)i;
+            *ioTreeCount = n + 1;
+            return;
         }
     }
-    return -1;
+}
+
+// Collect attached sub-machines via verified carrier pointers (+0x0FE8) and parent coupler/direct links (+0x1A20, +0x1A18).
+static int CollectAttachedTree(
+    uintptr_t mBegin,
+    size_t    mCount,
+    uintptr_t rootMachPtr,
+    int32_t   rootSeatIdx,
+    bool      includeSelfCarrier,
+    uintptr_t* outMachs,
+    int32_t*   outIndices,
+    int        maxTree
+) {
+    if (!IsPlausiblePtr(rootMachPtr) || !mBegin || mCount == 0 || maxTree <= 1) return 0;
+    outMachs[0] = rootMachPtr;
+    outIndices[0] = rootSeatIdx;
+    int treeCount = 1;
+
+    if (includeSelfCarrier) {
+        uintptr_t selfCar = *(const uintptr_t*)(rootMachPtr + game_offsets::MACHINE_CARRIER_PTR);
+        if (selfCar != rootMachPtr) {
+            AddMachineToTreeIfPresent(selfCar, mBegin, mCount, outMachs, outIndices, &treeCount, maxTree);
+        }
+    }
+
+    for (int depth = 0; depth < 4; ++depth) {
+        int prevCount = treeCount;
+
+        for (size_t i = 0; i < mCount && treeCount < maxTree; ++i) {
+            uintptr_t m = *(const uintptr_t*)(mBegin + i * sizeof(uintptr_t));
+            if (!IsPlausiblePtr(m)) continue;
+            bool already = false;
+            for (int t = 0; t < treeCount; ++t) {
+                if (outMachs[t] == m) { already = true; break; }
+            }
+            if (already) continue;
+
+            uintptr_t carrier = *(const uintptr_t*)(m + game_offsets::MACHINE_CARRIER_PTR);
+            if (!IsPlausiblePtr(carrier)) continue;
+            for (int t = 0; t < prevCount; ++t) {
+                if (outMachs[t] == carrier) {
+                    outMachs[treeCount] = m;
+                    outIndices[treeCount] = (int32_t)i;
+                    treeCount++;
+                    break;
+                }
+            }
+        }
+
+        for (int t = 0; t < prevCount && treeCount < maxTree; ++t) {
+            uintptr_t parent = outMachs[t];
+            if (!IsPlausiblePtr(parent)) continue;
+            uintptr_t directChild = *(const uintptr_t*)(parent + game_offsets::MACHINE_DIRECT_ATT);
+            AddMachineToTreeIfPresent(directChild, mBegin, mCount, outMachs, outIndices, &treeCount, maxTree);
+
+            uintptr_t coupler = *(const uintptr_t*)(parent + game_offsets::MACHINE_COUPLER_PTR);
+            if (IsPlausiblePtr(coupler)) {
+                uintptr_t childA = *(const uintptr_t*)(coupler + game_offsets::COUPLER_ATTACHED_A);
+                uintptr_t childB = *(const uintptr_t*)(coupler + game_offsets::COUPLER_ATTACHED_B);
+                AddMachineToTreeIfPresent(childA, mBegin, mCount, outMachs, outIndices, &treeCount, maxTree);
+                AddMachineToTreeIfPresent(childB, mBegin, mCount, outMachs, outIndices, &treeCount, maxTree);
+            }
+        }
+
+        if (treeCount == prevCount) break;
+    }
+    return treeCount;
 }
 
 static bool TryClassifyAttachedContainer(
@@ -649,23 +1192,22 @@ static void SehReadSiteAndContainer(
                         if (vehicleKind == VK_HAULER) {
                             foundIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, machPtr, out->seatIdx);
                         } else if (vehicleKind == VK_LOADER) {
-                            // 1) Scan attachment Machine* entries whose ATT_CARRIER_MACHINE == machPtr
-                            if (g_findAttachment && mCount > 0) {
-                                for (size_t i = 0; i < mCount; ++i) {
-                                    uintptr_t m = *(const uintptr_t*)(mBegin + i * sizeof(uintptr_t));
-                                    if (!m || m == machPtr) continue;
-                                    uintptr_t att = g_findAttachment(site, m);
-                                    if (!att) continue;
-                                    uintptr_t carrier = *(const uintptr_t*)(att + g_build->attCarrierMachine);
-                                    if (carrier != machPtr) continue;
-
+                            // 1) Traverse attached quick-coupler / direct tree (+0x0FE8 carrier, +0x1A20, +0x1A18 coupler)
+                            if (mCount > 0) {
+                                constexpr int MAX_TREE = 16;
+                                uintptr_t treeMachs[MAX_TREE] = {};
+                                int32_t   treeIndices[MAX_TREE] = {};
+                                int treeCount = CollectAttachedTree(mBegin, mCount, machPtr, out->seatIdx, false,
+                                                                    treeMachs, treeIndices, MAX_TREE);
+                                for (int t = 1; t < treeCount; ++t) {
+                                    uintptr_t m = treeMachs[t];
                                     char candName[64];
                                     CopyGStrBounded((const GStr*)(m + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
                                     if (candName[0]) {
                                         snprintf(out->attachName, sizeof(out->attachName), "%s", candName);
                                     }
                                     if (!candName[0] || IsBucketName(candName)) {
-                                        int32_t cIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, m, (int32_t)i);
+                                        int32_t cIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, m, treeIndices[t]);
                                         if (cIdx >= 0) {
                                             foundIdx = cIdx;
                                             out->attachMachinePtr = m;
@@ -758,29 +1300,15 @@ static void SehReadSiteAndContainer(
                             }
 
                             // Check carried/attached sub-machines (e.g. hooklift tipper bed, dump trailer, or modded loader bucket)
-                            if (foundIdx < 0 && g_findAttachment) {
-                                uintptr_t selfAtt = g_findAttachment(site, machPtr);
-                                uintptr_t selfCar = selfAtt ? *(const uintptr_t*)(selfAtt + g_build->attCarrierMachine) : 0;
-                                if (selfCar && selfCar != machPtr) {
-                                    int32_t carIdx = FindMachineIndexByPtr(mBegin, mCount, selfCar);
-                                    int32_t cIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, selfCar, carIdx);
-                                    char candName[64];
-                                    CopyGStrBounded((const GStr*)(selfCar + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
-                                    if (TryClassifyAttachedContainer(contBegin, contCount, cIdx, selfCar, candName, out, &vehicleKind)) {
-                                        foundIdx = cIdx;
-                                    }
-                                }
-                            }
-
-                            if (foundIdx < 0 && g_findAttachment && mCount > 0) {
-                                for (size_t i = 0; i < mCount; ++i) {
-                                    uintptr_t m = *(const uintptr_t*)(mBegin + i * sizeof(uintptr_t));
-                                    if (!m || m == machPtr) continue;
-                                    uintptr_t att = g_findAttachment(site, m);
-                                    if (!att) continue;
-                                    if (*(const uintptr_t*)(att + g_build->attCarrierMachine) != machPtr) continue;
-
-                                    int32_t cIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, m, (int32_t)i);
+                            if (foundIdx < 0 && mCount > 0) {
+                                constexpr int MAX_TREE = 16;
+                                uintptr_t treeMachs[MAX_TREE] = {};
+                                int32_t   treeIndices[MAX_TREE] = {};
+                                int treeCount = CollectAttachedTree(mBegin, mCount, machPtr, out->seatIdx, true,
+                                                                    treeMachs, treeIndices, MAX_TREE);
+                                for (int t = 1; t < treeCount; ++t) {
+                                    uintptr_t m = treeMachs[t];
+                                    int32_t cIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, m, treeIndices[t]);
                                     char candName[64];
                                     CopyGStrBounded((const GStr*)(m + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
                                     if (TryClassifyAttachedContainer(contBegin, contCount, cIdx, m, candName, out, &vehicleKind)) {
@@ -1181,15 +1709,17 @@ static void SehLogLoaderDiag(uintptr_t site, uintptr_t loaderMachPtr, int32_t co
 
         for (size_t i = 0; i < mCount; ++i) {
             uintptr_t m = *(const uintptr_t*)(mBegin + i * sizeof(uintptr_t));
-            if (!m) continue;
+            if (!IsPlausiblePtr(m)) continue;
             char nm[48] = {};
             CopyGStrBounded((const GStr*)(m + game_offsets::MACHINE_NAME_GSTR), nm, sizeof(nm));
-            uintptr_t att = g_findAttachment ? g_findAttachment(site, m) : 0;
-            uintptr_t car = att ? *(const uintptr_t*)(att + g_build->attCarrierMachine) : 0;
+            uintptr_t rawCar = *(const uintptr_t*)(m + game_offsets::MACHINE_CARRIER_PTR);
+            uintptr_t car = IsPlausiblePtr(rawCar) ? rawCar : 0;
+            uintptr_t dir = *(const uintptr_t*)(m + game_offsets::MACHINE_DIRECT_ATT);
+            if (!IsPlausiblePtr(dir)) dir = 0;
             int32_t cfm = g_contForMachine ? g_contForMachine(site, (uint32_t)i) : -1;
-            if (att || cfm >= 0 || IsBucketName(nm) || m == loaderMachPtr) {
-                ml->Log(MOD, "  m[%zu]=0x%llX '%s' att=0x%llX car=0x%llX cfm=%d",
-                        i, (unsigned long long)m, nm, (unsigned long long)att, (unsigned long long)car, cfm);
+            if (car || dir || cfm >= 0 || IsBucketName(nm) || m == loaderMachPtr) {
+                ml->Log(MOD, "  m[%zu]=0x%llX '%s' car=0x%llX dir=0x%llX cfm=%d",
+                        i, (unsigned long long)m, nm, (unsigned long long)car, (unsigned long long)dir, cfm);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1202,19 +1732,51 @@ static void SehLogLoaderDiag(uintptr_t site, uintptr_t loaderMachPtr, int32_t co
 // ============================================================================
 
 static void OnTick(uintptr_t site) {
-    if (!g_settingsLoaded) LoadSettingsFromIni();
+    ULONGLONG nowMs = GetTickCount64();
+    if (!g_settingsLoaded || g_reqReloadSettings.exchange(false) || (nowMs - g_lastSettingsPollMs >= 500)) {
+        LoadSettingsFromIni();
+    }
 
-    if (ml->KeyPressed(MOD, "toggle menu")) {
+    bool hotkeysSuppressed = (g_rebindSlot.load() >= 0) || (nowMs < g_suppressHotkeysUntilMs.load());
+    bool pressed[HK_COUNT] = {};
+    bool pourHeld = false;
+
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < HK_COUNT; ++i) {
+        bool down = IsHotkeyDownRaw(g_hotkeys[i].hotkey);
+        if (hotkeysSuppressed) {
+            g_hotkeys[i].wasDown = down;
+            pressed[i] = false;
+        } else {
+            pressed[i] = down && !g_hotkeys[i].wasDown;
+            g_hotkeys[i].wasDown = down;
+        }
+    }
+    pourHeld = !hotkeysSuppressed && IsHotkeyDownRaw(g_hotkeys[HK_HOLD_POUR].hotkey);
+    LeaveCriticalSection(&g_lock);
+
+    if (pressed[HK_TOGGLE_MENU] || pressed[HK_ALT_TOGGLE_MENU]) {
         bool nowOpen = !g_menuOpen.load();
         if (nowOpen) {
             LoadSettingsFromIni();
             g_syncSlidersNextFrame.store(true);
+        } else {
+            g_rebindSlot.store(-1);
         }
         g_menuOpen.store(nowOpen);
+    }
+    if (pressed[HK_TOGGLE_SAFETY]) {
+        bool nextSafety = !g_pendingSpawnSafety.load();
+        g_pendingSpawnSafety.store(nextSafety);
+        g_reqSaveSettings.store(true);
+        g_pourStallLocked = false;
+        g_pourReleaseLatch = false;
+        ml->Toast(nextSafety ? "Hauler Fill: Spawn Safety ON" : "Hauler Fill: Spawn Safety OFF");
     }
 
     if (!site || !g_buildSupported || g_faulted) {
         g_menuOpen.store(false);
+        g_rebindSlot.store(-1);
         g_reqUiPouring.store(false);
         g_lastSite = 0;
         g_lastControlled = 0;
@@ -1285,9 +1847,10 @@ static void OnTick(uintptr_t site) {
     bool inVehicle = (!snap.onFoot) && (vehKind != VK_NONE) && snap.hasContainer;
     bool isBucket = inVehicle && snap.isBucket;
     bool hasGrid = inVehicle && snap.hasGrid;
-    // Block hauler pouring well before steep dump angle; keep bucket margin for normal curl.
-    float minAxisY = isBucket ? 0.55f : 0.82f;
-    bool containerTilted = inVehicle && (snap.containerCopy.axis_y[1] < minAxisY);
+    bool spawnSafety = g_pendingSpawnSafety.load();
+    // Relaxed tilt thresholds when safety is on (still stops steep dump/tipping), bypassed when safety is off.
+    float minAxisY = isBucket ? 0.42f : 0.70f;
+    bool containerTilted = spawnSafety && inVehicle && (snap.containerCopy.axis_y[1] < minAxisY);
 
     bool mpOnline = false;
     bool mpGuest = false;
@@ -1400,10 +1963,11 @@ static void OnTick(uintptr_t site) {
         ml->SetSetting(MOD, "grains per tick", tmp);
         snprintf(tmp, sizeof(tmp), "%d", targetFillPct);
         ml->SetSetting(MOD, "target fill pct", tmp);
+        ml->SetSetting(MOD, "spawn safety", spawnSafety ? "true" : "false");
     }
 
     // Process Hold-to-Pour requests and hotkeys
-    bool keyPourHeld = ml->KeyHeld(MOD, "hold pour") != 0;
+    bool keyPourHeld = pourHeld;
     bool uiPourHeld = g_reqUiPouring.load();
     bool rawPourRequested = keyPourHeld || uiPourHeld;
 
@@ -1458,6 +2022,7 @@ static void OnTick(uintptr_t site) {
     g_state.spawnHeight = spawnHeight;
     g_state.grainsPerTick = grainsPerTick;
     g_state.targetFillPct = targetFillPct;
+    g_state.spawnSafety = spawnSafety;
 
     g_state.materialCount = snap.matCount;
     for (int i = 0; i < snap.matCount; ++i) {
@@ -1490,7 +2055,7 @@ static void OnTick(uintptr_t site) {
         ml->SetSetting(MOD, "default material", g_preferredMaterial);
     }
 
-    if (ml->KeyPressed(MOD, "next material") && g_state.materialCount > 0) {
+    if (pressed[HK_NEXT_MATERIAL] && g_state.materialCount > 0) {
         g_state.selectedMatIdx = (g_state.selectedMatIdx + 1) % g_state.materialCount;
         snprintf(g_preferredMaterial, sizeof(g_preferredMaterial), "%s", g_state.materials[g_state.selectedMatIdx].name);
         ml->SetSetting(MOD, "default material", g_preferredMaterial);
@@ -1568,7 +2133,7 @@ static void OnTick(uintptr_t site) {
             g_reqUiPouring.store(false);
             g_pourReleaseLatch = true;
             wantPour = false;
-        } else if (targetFillM3 <= 0.0 || (estTotalBeforeSpawn >= targetFillM3 - 0.001) || (hasGrid && snap.gridRemainM3 <= 0.002)) {
+        } else if (spawnSafety && (targetFillM3 <= 0.0 || (estTotalBeforeSpawn >= targetFillM3 - 0.001) || (hasGrid && snap.gridRemainM3 <= 0.002))) {
             if (hasGrid && snap.gridRemainM3 <= 0.002 && estTotalBeforeSpawn < targetFillM3 - 0.001) {
                 ToastDebounced("Container full - stopped to prevent overspill", 2000);
             } else {
@@ -1580,7 +2145,7 @@ static void OnTick(uintptr_t site) {
             g_reqUiPouring.store(false);
             g_pourReleaseLatch = true;
             wantPour = false;
-        } else if (g_pourStallLocked) {
+        } else if (spawnSafety && g_pourStallLocked) {
             ToastDebounced("Container full - stopped to prevent overspill", 2000);
             g_reqUiPouring.store(false);
             g_pourReleaseLatch = true;
@@ -1609,10 +2174,10 @@ static void OnTick(uintptr_t site) {
     }
 
     int batchCount = grainsPerTick;
-    if (isBucket && batchCount > BUCKET_MAX_GRAINS_PER_TICK) {
+    if (spawnSafety && isBucket && batchCount > BUCKET_MAX_GRAINS_PER_TICK) {
         batchCount = BUCKET_MAX_GRAINS_PER_TICK;
     }
-    if (shouldSpawn && targetFillM3 > 0.0) {
+    if (shouldSpawn && spawnSafety && targetFillM3 > 0.0) {
         double estTotal = estTotalBeforeSpawn;
         if (estTotal >= 0.70 * targetFillM3) {
             int taperCap = isBucket ? 3 : 10;
@@ -1676,9 +2241,11 @@ static void OnTick(uintptr_t site) {
             if (activeMatId > 31) {
                 ToastDebounced("Material ID exceeds ContainerGrid limit");
             } else {
-                double remTarget = (targetFillM3 > 0.0) ? (targetFillM3 - snap.containerM3) : ((double)batchCount * game_offsets::GRAIN_VOLUME_M3);
                 double budgetM3 = (double)batchCount * game_offsets::GRAIN_VOLUME_M3;
-                if (budgetM3 > remTarget) budgetM3 = remTarget;
+                if (spawnSafety) {
+                    double remTarget = (targetFillM3 > 0.0) ? (targetFillM3 - snap.containerM3) : budgetM3;
+                    if (budgetM3 > remTarget) budgetM3 = remTarget;
+                }
                 double addedM3 = 0.0;
                 int steps = SehFillGridBatch(site, snap.debugContIdx, activeMatId, budgetM3, &addedM3);
                 if (steps < 0) {
@@ -1698,23 +2265,24 @@ static void OnTick(uintptr_t site) {
                         g_state.currentM3 = snap.containerM3 + addedM3;
                         g_gridAddedSinceGain += addedM3;
                         g_gridTicksSinceGain++;
-                        if ((g_gridTicksSinceGain >= 15U && g_gridAddedSinceGain >= 0.35 &&
-                             snap.containerM3 < g_gridBaselineM3 + g_gridAddedSinceGain * 0.35) ||
-                            (g_gridTicksSinceGain >= 6U && g_gridAddedSinceGain >= 0.15 &&
-                             snap.containerM3 + 0.05 < g_gridBaselineM3)) {
+                        if (spawnSafety &&
+                            ((g_gridTicksSinceGain >= 30U && g_gridAddedSinceGain >= 0.45 &&
+                              snap.containerM3 < g_gridBaselineM3 + g_gridAddedSinceGain * 0.30) ||
+                             (g_gridTicksSinceGain >= 14U && g_gridAddedSinceGain >= 0.25 &&
+                              snap.containerM3 + 0.05 < g_gridBaselineM3))) {
                             drainingOut = true;
                         }
                     }
-                    if (fullStop || drainingOut) {
+                    if (spawnSafety && (fullStop || drainingOut)) {
                         g_pourStallLocked = true;
                         g_pourReleaseLatch = true;
                         g_reqUiPouring.store(false);
                         g_state.pouring = false;
                     }
                     LeaveCriticalSection(&g_lock);
-                    if (drainingOut) {
+                    if (spawnSafety && drainingOut) {
                         ToastDebounced("Material spilling out (check tailgate / bed) - stopped!", 2000);
-                    } else if (fullStop) {
+                    } else if (spawnSafety && fullStop) {
                         ToastDebounced("Container full - stopped to prevent overspill");
                     }
                 }
@@ -1734,11 +2302,11 @@ static void OnTick(uintptr_t site) {
                 bool stalledOverflow = false;
                 EnterCriticalSection(&g_lock);
                 g_state.sessionGrainsSpawned += (uint64_t)nSpawned;
-                if (nSpawned > 0 && snap.bucketNearbyGrains >= 0) {
+                if (spawnSafety && nSpawned > 0 && snap.bucketNearbyGrains >= 0) {
                     g_grainsSinceIncrease += (uint64_t)nSpawned;
                     g_ticksSinceIncrease++;
-                    if ((g_ticksSinceIncrease >= 14U && g_grainsSinceIncrease >= 24ULL) ||
-                        (snap.bucketNearbyGrains + 4 < g_bucketBaselineGrains)) {
+                    if ((g_ticksSinceIncrease >= 30U && g_grainsSinceIncrease >= 40ULL) ||
+                        (snap.bucketNearbyGrains + 6 < g_bucketBaselineGrains)) {
                         g_pourStallLocked = true;
                         g_pourReleaseLatch = true;
                         g_reqUiPouring.store(false);
@@ -1772,10 +2340,25 @@ static void OnTick(uintptr_t site) {
 
     // Show bottom paper card while active
     if (GetTickCount64() < g_cardUntil && inVehicle && !mpBlocked) {
-        char kMat[24] = {}, kMenu[24] = {}, kPour[24] = {};
-        ml->KeyName(MOD, "next material", kMat, sizeof(kMat));
-        ml->KeyName(MOD, "toggle menu", kMenu, sizeof(kMenu));
-        ml->KeyName(MOD, "hold pour", kPour, sizeof(kPour));
+        char kMat[24] = {}, kMenu[24] = {}, kMenuAlt[24] = {}, kPour[24] = {}, kMenuCard[24] = {};
+        EnterCriticalSection(&g_lock);
+        snprintf(kMat, sizeof(kMat), "%s", g_hotkeys[HK_NEXT_MATERIAL].chip);
+        snprintf(kMenu, sizeof(kMenu), "%s", g_hotkeys[HK_TOGGLE_MENU].chip);
+        snprintf(kMenuAlt, sizeof(kMenuAlt), "%s", g_hotkeys[HK_ALT_TOGGLE_MENU].chip);
+        snprintf(kPour, sizeof(kPour), "%s", g_hotkeys[HK_HOLD_POUR].display);
+        LeaveCriticalSection(&g_lock);
+
+        if (kMenu[0] && kMenuAlt[0]) {
+            char both[32] = {};
+            snprintf(both, sizeof(both), "%s/%s", kMenu, kMenuAlt);
+            if (strlen(both) <= 15) {
+                snprintf(kMenuCard, sizeof(kMenuCard), "%s", both);
+            } else {
+                snprintf(kMenuCard, sizeof(kMenuCard), "%s", kMenu);
+            }
+        } else {
+            snprintf(kMenuCard, sizeof(kMenuCard), "%s", kMenu[0] ? kMenu : kMenuAlt);
+        }
 
         char stateLine[112];
         const char* selName = activeMatName[0] ? activeMatName : g_preferredMaterial;
@@ -1787,14 +2370,15 @@ static void OnTick(uintptr_t site) {
         }
 
         char hintLine[96];
-        snprintf(hintLine, sizeof(hintLine), "Hold %s to pour cleanly into %s", kPour[0] ? kPour : "pour key", partWord);
+        snprintf(hintLine, sizeof(hintLine), "Hold %s to pour cleanly into %s",
+                 (kPour[0] && strcmp(kPour, "None") != 0) ? kPour : "pour key", partWord);
 
         MLCard c = {};
         c.title = "Hauler Fill";
         c.state = stateLine;
         c.keys = 2;
-        c.key[0] = kMat;  c.what[0] = "Next material";
-        c.key[1] = kMenu; c.what[1] = g_menuOpen.load() ? "Close menu" : "Open menu";
+        c.key[0] = kMat;      c.what[0] = "Next material";
+        c.key[1] = kMenuCard; c.what[1] = g_menuOpen.load() ? "Close menu" : "Open menu";
         c.hint = hintLine;
         ml->Card(&c);
     }
@@ -1804,9 +2388,111 @@ static void OnTick(uintptr_t site) {
 // Frame callback (ImGui clipboard UI)
 // ============================================================================
 
+static bool s_rebindPrevDown[256] = {};
+static uint16_t s_rebindPendingModVk = 0;
+
+static void BeginRebindCapture(int slot) {
+    for (int vk = 0; vk < 256; ++vk) {
+        s_rebindPrevDown[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+    s_rebindPendingModVk = 0;
+    g_rebindSlot.store(slot);
+}
+
+static void PollRebindCapture() {
+    int slot = g_rebindSlot.load();
+    if (slot < 0 || slot >= HK_COUNT) return;
+
+    if (!IsGameWindowForeground()) {
+        for (int vk = 0; vk < 256; ++vk) {
+            s_rebindPrevDown[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        }
+        s_rebindPendingModVk = 0;
+        return;
+    }
+
+    bool nowDown[256] = {};
+    for (int vk = 0; vk < 256; ++vk) {
+        nowDown[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+
+    // Esc cancels rebinding cleanly without modifying the slot
+    if (nowDown[VK_ESCAPE] && !s_rebindPrevDown[VK_ESCAPE]) {
+        g_rebindSlot.store(-1);
+        s_rebindPendingModVk = 0;
+        g_suppressHotkeysUntilMs.store(GetTickCount64() + 250);
+        memcpy(s_rebindPrevDown, nowDown, sizeof(nowDown));
+        return;
+    }
+
+    // Ignore while left mouse button is still held from clicking Rebind
+    if (nowDown[VK_LBUTTON]) {
+        memcpy(s_rebindPrevDown, nowDown, sizeof(nowDown));
+        return;
+    }
+
+    static const uint16_t kModScan[] = {
+        VK_RSHIFT, VK_LSHIFT, VK_RCONTROL, VK_LCONTROL, VK_RMENU, VK_LMENU
+    };
+    for (size_t i = 0; i < sizeof(kModScan) / sizeof(kModScan[0]); ++i) {
+        uint16_t mvk = kModScan[i];
+        if (nowDown[mvk] && !s_rebindPrevDown[mvk]) {
+            s_rebindPendingModVk = mvk;
+        }
+    }
+
+    uint16_t capturedVk = 0;
+    for (uint16_t vk = 1; vk < 256; ++vk) {
+        if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_ESCAPE || IsModKeyVk(vk)) continue;
+        if (nowDown[vk] && !s_rebindPrevDown[vk] && IsBindableNonModVk(vk)) {
+            capturedVk = vk;
+            break;
+        }
+    }
+
+    if (capturedVk != 0) {
+        uint8_t mods = 0;
+        if (nowDown[VK_CONTROL] || nowDown[VK_LCONTROL] || nowDown[VK_RCONTROL]) mods |= HK_MOD_CTRL;
+        if (nowDown[VK_MENU] || nowDown[VK_LMENU] || nowDown[VK_RMENU]) mods |= HK_MOD_ALT;
+        if (nowDown[VK_SHIFT] || nowDown[VK_LSHIFT] || nowDown[VK_RSHIFT]) mods |= HK_MOD_SHIFT;
+
+        char newVal[48] = {};
+        FormatSingleHotkey(capturedVk, mods, false, newVal, sizeof(newVal));
+        if (newVal[0]) {
+            SaveHotkeyBinding(slot, newVal);
+            char msg[96];
+            snprintf(msg, sizeof(msg), "%s bound to %s", kHotkeyDefs[slot].uiLabel, newVal);
+            ml->Toast(msg);
+        }
+        g_rebindSlot.store(-1);
+        s_rebindPendingModVk = 0;
+        g_suppressHotkeysUntilMs.store(GetTickCount64() + 350);
+        memcpy(s_rebindPrevDown, nowDown, sizeof(nowDown));
+        return;
+    }
+
+    // Standalone modifier bind on release (e.g. RightShift, RightCtrl, RightAlt)
+    if (s_rebindPendingModVk != 0 && s_rebindPrevDown[s_rebindPendingModVk] && !nowDown[s_rebindPendingModVk]) {
+        char newVal[48] = {};
+        FormatVkToken(s_rebindPendingModVk, false, newVal, sizeof(newVal));
+        if (newVal[0]) {
+            SaveHotkeyBinding(slot, newVal);
+            char msg[96];
+            snprintf(msg, sizeof(msg), "%s bound to %s", kHotkeyDefs[slot].uiLabel, newVal);
+            ml->Toast(msg);
+        }
+        g_rebindSlot.store(-1);
+        s_rebindPendingModVk = 0;
+        g_suppressHotkeysUntilMs.store(GetTickCount64() + 350);
+    }
+
+    memcpy(s_rebindPrevDown, nowDown, sizeof(nowDown));
+}
+
 static void OnFrame(uintptr_t site) {
     (void)site;
     if (!g_menuOpen.load()) {
+        g_rebindSlot.store(-1);
         if (g_mouseFreed) {
             ml->FreeMouse(MOD, 0);
             g_mouseFreed = false;
@@ -1825,20 +2511,27 @@ static void OnFrame(uintptr_t site) {
         g_mouseFreed = true;
     }
 
+    PollRebindCapture();
+
     UiSnapshot s;
+    char hkDisplay[HK_COUNT][64] = {};
     EnterCriticalSection(&g_lock);
     s = g_state;
+    for (int i = 0; i < HK_COUNT; ++i) {
+        snprintf(hkDisplay[i], sizeof(hkDisplay[i]), "%s", g_hotkeys[i].display);
+    }
     LeaveCriticalSection(&g_lock);
 
     paper::Begin(g);
     const float k = paper::S();
-    ImGui::SetNextWindowSize(ImVec2(440.0f * k, 560.0f * k), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(390.0f * k, 440.0f * k), ImVec2(640.0f * k, 780.0f * k));
+    ImGui::SetNextWindowSize(ImVec2(470.0f * k, 700.0f * k), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(410.0f * k, 460.0f * k), ImVec2(720.0f * k, 960.0f * k));
 
     if (ImGui::Begin("##hauler_fill", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse)) {
         paper::KeepOnScreen();
         paper::Sheet();
         if (paper::Title("HAULER FILL", "Close")) {
+            g_rebindSlot.store(-1);
             g_menuOpen.store(false);
             ml->FreeMouse(MOD, 0);
             g_mouseFreed = false;
@@ -1846,7 +2539,7 @@ static void OnFrame(uintptr_t site) {
         }
 
         if (!s.buildSupported || s.faulted) {
-            paper::Note(s.faulted ? "Spawner stopped due to memory guard fault." : "Unsupported game build (requires 5c25db8fe242 or 3c3449b46d64).");
+            paper::Note(s.faulted ? "Spawner stopped due to memory guard fault." : "Unsupported game build (requires 5c25db8fe242, 3c3449b46d64, or 25c710534b58).");
             ImGui::End();
             return;
         }
@@ -1878,7 +2571,7 @@ static void OnFrame(uintptr_t site) {
             paper::Note("No site materials loaded yet.");
         } else {
             float availW = ImGui::GetContentRegionAvail().x;
-            float listH = 148.0f * k;
+            float listH = 112.0f * k;
             ImGui::BeginChild("##mat_list", ImVec2(availW, listH), false);
             const int cols = 2;
             float colW = (availW - 14.0f * k) / cols;
@@ -1919,17 +2612,107 @@ static void OnFrame(uintptr_t site) {
             g_pendingTargetFillPct.store((int)(uiTargetPct + 0.5f));
             g_reqSaveSettings.store(true);
         }
-        if (s.isBucket && (int)(uiRate + 0.5f) > BUCKET_MAX_GRAINS_PER_TICK) {
+        bool curSafety = g_pendingSpawnSafety.load();
+        if (curSafety && s.isBucket && (int)(uiRate + 0.5f) > BUCKET_MAX_GRAINS_PER_TICK) {
             char capNote[96];
             snprintf(capNote, sizeof(capNote), "Bucket rate auto-capped at %d grains/tick to prevent overspill.", BUCKET_MAX_GRAINS_PER_TICK);
             paper::Note(capNote);
+        }
+
+        float fullW = ImGui::GetContentRegionAvail().x;
+        const char* safetyLabel = curSafety ? "Spawn Safety: ON (Tilt & Overspill Guard)" : "Spawn Safety: OFF (Force Pour)";
+        if (paper::Button(safetyLabel, ImVec2(fullW, 28.0f * k), !curSafety, paper::kCaps * 0.85f, 28.0f * k)) {
+            g_pendingSpawnSafety.store(!curSafety);
+            g_reqSaveSettings.store(true);
+        }
+        if (!curSafety) {
+            paper::Note("Safety OFF: tilt/level and overspill auto-stop locks are disabled.");
+        }
+
+        paper::Rule();
+        paper::Sub("Keybinds (60% / 70% Ready)");
+
+        int activeRebind = g_rebindSlot.load();
+        float availBindW = ImGui::GetContentRegionAvail().x;
+        float rowH = std::floor(24.0f * k);
+        float gapW = std::floor(5.0f * k);
+        float clearW = std::floor(54.0f * k);
+        float rebindW = std::floor(98.0f * k);
+        float textAreaW = availBindW - rebindW - clearW - 2.0f * gapW;
+        if (textAreaW < 120.0f * k) textAreaW = 120.0f * k;
+
+        for (int i = 0; i < HK_COUNT; ++i) {
+            bool listening = (activeRebind == i);
+            bool isNone = (strcmp(hkDisplay[i], "None") == 0);
+            ImVec2 rp = ImGui::GetCursorScreenPos();
+            ImDrawList* rdl = ImGui::GetWindowDrawList();
+
+            const char* keyShown = listening ? "Press key..." : hkDisplay[i];
+            ImU32 keyCol = listening ? paper::kRed : (isNone ? paper::kMuted : paper::kInk);
+
+            float kw = 0.0f;
+            {
+                paper::Font f(paper::fMonoBold, paper::kMono * 0.88f);
+                ImVec2 ts = ImGui::CalcTextSize(keyShown);
+                kw = ts.x;
+                rdl->AddText(ImVec2(rp.x + textAreaW - ts.x, rp.y + std::floor((rowH - ts.y) * 0.5f)), keyCol, keyShown);
+            }
+            {
+                paper::Font f(paper::fLabel, paper::kLabel * 0.88f);
+                ImVec2 ls = ImGui::CalcTextSize(kHotkeyDefs[i].uiLabel);
+                rdl->AddText(ImVec2(rp.x, rp.y + std::floor((rowH - ls.y) * 0.5f)), paper::kInk, kHotkeyDefs[i].uiLabel);
+                paper::Leader(rdl, rp.x + ls.x + 6.0f * k, rp.x + textAreaW - kw - 6.0f * k, rp.y + rowH * 0.64f, 0.38f);
+            }
+
+            ImGui::PushID(i);
+            ImGui::SetCursorScreenPos(ImVec2(rp.x + textAreaW + gapW, rp.y));
+            if (paper::Button(listening ? "Cancel" : "Rebind", ImVec2(rebindW, rowH), listening, paper::kCaps * 0.80f, rowH)) {
+                if (listening) {
+                    g_rebindSlot.store(-1);
+                } else {
+                    BeginRebindCapture(i);
+                }
+            }
+            ImGui::SameLine(0, gapW);
+            if (isNone) ImGui::BeginDisabled();
+            if (paper::Button("Clear", ImVec2(clearW, rowH), false, paper::kCaps * 0.80f, rowH)) {
+                if (listening) g_rebindSlot.store(-1);
+                SaveHotkeyBinding(i, "none");
+                char msg[96];
+                snprintf(msg, sizeof(msg), "%s cleared", kHotkeyDefs[i].uiLabel);
+                ml->Toast(msg);
+            }
+            if (isNone) ImGui::EndDisabled();
+            ImGui::PopID();
+
+            ImGui::SetCursorScreenPos(ImVec2(rp.x, rp.y + rowH + std::floor(3.0f * k)));
+            ImGui::Dummy(ImVec2(availBindW, 0));
+        }
+
+        if (activeRebind >= 0) {
+            paper::Dim("Press any key, mouse4/5, RightShift, or combo (Esc to cancel).", paper::kRed);
+        }
+
+        const char* const presetLabels[2] = { "60% / 70% Preset", "Default Keys" };
+        int hitPreset = paper::ButtonRow(presetLabels, -1, 500, paper::kCaps * 0.82f);
+        if (hitPreset == 0) {
+            g_rebindSlot.store(-1);
+            for (int i = 0; i < HK_COUNT; ++i) {
+                SaveHotkeyBinding(i, kHotkeyDefs[i].preset60Val);
+            }
+            ml->Toast("60%/70% preset: Insert/RightShift menu, \\ pour, ] material");
+        } else if (hitPreset == 1) {
+            g_rebindSlot.store(-1);
+            for (int i = 0; i < HK_COUNT; ++i) {
+                SaveHotkeyBinding(i, kHotkeyDefs[i].defaultVal);
+            }
+            ml->Toast("Restored default Hauler Fill keybinds");
         }
 
         paper::Rule();
         paper::Sub("Actions");
 
         bool canAct = s.inVehicle && !s.containerTilted && !s.mpBlocked && s.materialCount > 0;
-        float fullW = ImGui::GetContentRegionAvail().x;
 
         if (!canAct) {
             ImGui::BeginDisabled();
@@ -1942,14 +2725,9 @@ static void OnFrame(uintptr_t site) {
             ImGui::EndDisabled();
         }
 
-        char kMenu[24] = {}, kPour[24] = {}, kNext[24] = {};
-        ml->KeyName(MOD, "toggle menu", kMenu, sizeof(kMenu));
-        ml->KeyName(MOD, "hold pour", kPour, sizeof(kPour));
-        ml->KeyName(MOD, "next material", kNext, sizeof(kNext));
-
-        char hint[160];
-        snprintf(hint, sizeof(hint), "Keys: %s menu | %s hold to pour | %s material (edit in mod_configs\\hauler_fill.ini)",
-                 kMenu, kPour, kNext);
+        char hint[192];
+        snprintf(hint, sizeof(hint), "Open: %s + %s | Pour: %s | Next Mat: %s (saved to mod_configs\\hauler_fill.ini)",
+                 hkDisplay[HK_TOGGLE_MENU], hkDisplay[HK_ALT_TOGGLE_MENU], hkDisplay[HK_HOLD_POUR], hkDisplay[HK_NEXT_MATERIAL]);
         paper::Note(hint);
     }
     ImGui::End();
@@ -1968,7 +2746,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID) {
         ml = MLBind();
         if (!ml) return TRUE;
 
-        const BuildProfile* matched = (ml->version >= 3 && ml->engine && ml->game_id && ml->game != nullptr)
+        const BuildProfile* matched = (ml->version >= 3 && ml->game_id && ml->game != nullptr)
                                       ? FindBuildProfile(ml->game_id)
                                       : nullptr;
         g_buildSupported = (matched != nullptr);
@@ -1979,13 +2757,12 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID) {
             g_contVolumeM3   = (ContVolumeM3Fn)(ml->game + matched->rvaContVolumeM3);
             g_contForMachine = (ContForMachineFn)(ml->game + matched->rvaContForMachine);
             g_contSimulator  = (ContSimulatorFn)(ml->game + matched->rvaContSimulator);
-            g_findAttachment = (FindAttachmentFn)(ml->game + matched->rvaFindAttachment);
             g_matMask40      = (MatMaskFn)(ml->game + matched->rvaMatMask40);
             g_matMask48      = (MatMaskFn)(ml->game + matched->rvaMatMask48);
             g_matMask50      = (MatMaskFn)(ml->game + matched->rvaMatMask50);
             g_contGridAdd    = (ContGridAddFn)(ml->game + matched->rvaContGridAdd);
         } else {
-            ml->Log(MOD, "build mismatch or loader engine off (game_id='%s', supported: 5c25db8fe242 / 3c3449b46d64)",
+            ml->Log(MOD, "build mismatch (game_id='%s', supported: 5c25db8fe242 / 3c3449b46d64 / 25c710534b58)",
                     (ml->version >= 3 && ml->game_id) ? ml->game_id : "");
         }
 

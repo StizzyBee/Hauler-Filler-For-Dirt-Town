@@ -1,7 +1,7 @@
 # Hauler Fill: spawn gravel, dirt, or any site material into your hauler bed or wheel loader bucket.
 # Installed as Dirt Town\mods\hauler_fill\ (hauler_fill.dll + mod.toml).
 name = "Hauler Fill"
-version = "1.2.1"
+version = "1.2.2"
 author = "yep"
 description = "Spawns gravel, dirt, or any active site material cleanly into your hauler bed or wheel loader bucket."
 loader = "2.4.0"

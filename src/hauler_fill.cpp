@@ -185,6 +185,8 @@ static CRITICAL_SECTION g_lock;
 static bool g_lockInit = false;
 static bool g_buildSupported = false;
 static bool g_faulted = false;
+static ULONGLONG g_faultRetryAtMs = 0;   // auto-retry the guarded read after this tick time
+static int g_faultCount = 0;             // consecutive faults (backoff + diagnostics)
 static GrainsSpawnFn g_grainsSpawn = nullptr;
 static ContVolumeM3Fn g_contVolumeM3 = nullptr;
 static ContForMachineFn g_contForMachine = nullptr;
@@ -258,6 +260,12 @@ static uint32_t g_ticksSinceIncrease = 0;
 static double g_gridBaselineM3 = 0.0;
 static double g_gridAddedSinceGain = 0.0;
 static uint32_t g_gridTicksSinceGain = 0;
+// Spill learning: grid stats can overstate a bed's physical rim depth. After the
+// first detected overspill, the measured M3 at that moment caps all future pour
+// targets for that machine (cleared on site change).
+struct SpillCapEntry { uintptr_t mach; double m3; };
+static SpillCapEntry g_spillCaps[8];
+static int g_spillCapCount = 0;
 static bool g_pourStallLocked = false;
 static bool g_pourReleaseLatch = false;
 static bool g_prevPouring = false;
@@ -974,6 +982,31 @@ static bool IsPlausiblePtr(uintptr_t p) {
     return p >= 0x10000ULL && p < 0x7FFFFFFFFFFFULL && (p & 0x7ULL) == 0;
 }
 
+// SEH-guarded field reads. During seat transitions the game can transiently hold
+// plausible-but-dangling Machine*/coupler pointers; faulting on one machine's fields
+// must skip that machine instead of aborting the whole site read (which used to
+// latch the spawner off permanently).
+static uintptr_t SafeReadPtr(uintptr_t base, uintptr_t off) {
+    if (!base) return 0;
+    __try {
+        return *(const uintptr_t*)(base + off);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static bool SafeCopyGStr(const GStr* gs, char* dst, size_t dstSize) {
+    if (dst && dstSize) dst[0] = 0;
+    if (!gs || !dst || dstSize == 0) return false;
+    __try {
+        CopyGStrBounded(gs, dst, dstSize);
+        return dst[0] != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        dst[0] = 0;
+        return false;
+    }
+}
+
 static void AddMachineToTreeIfPresent(
     uintptr_t candPtr,
     uintptr_t mBegin,
@@ -1016,7 +1049,7 @@ static int CollectAttachedTree(
     int treeCount = 1;
 
     if (includeSelfCarrier) {
-        uintptr_t selfCar = *(const uintptr_t*)(rootMachPtr + game_offsets::MACHINE_CARRIER_PTR);
+        uintptr_t selfCar = SafeReadPtr(rootMachPtr, game_offsets::MACHINE_CARRIER_PTR);
         if (selfCar != rootMachPtr) {
             AddMachineToTreeIfPresent(selfCar, mBegin, mCount, outMachs, outIndices, &treeCount, maxTree);
         }
@@ -1034,7 +1067,7 @@ static int CollectAttachedTree(
             }
             if (already) continue;
 
-            uintptr_t carrier = *(const uintptr_t*)(m + game_offsets::MACHINE_CARRIER_PTR);
+            uintptr_t carrier = SafeReadPtr(m, game_offsets::MACHINE_CARRIER_PTR);
             if (!IsPlausiblePtr(carrier)) continue;
             for (int t = 0; t < prevCount; ++t) {
                 if (outMachs[t] == carrier) {
@@ -1049,13 +1082,13 @@ static int CollectAttachedTree(
         for (int t = 0; t < prevCount && treeCount < maxTree; ++t) {
             uintptr_t parent = outMachs[t];
             if (!IsPlausiblePtr(parent)) continue;
-            uintptr_t directChild = *(const uintptr_t*)(parent + game_offsets::MACHINE_DIRECT_ATT);
+            uintptr_t directChild = SafeReadPtr(parent, game_offsets::MACHINE_DIRECT_ATT);
             AddMachineToTreeIfPresent(directChild, mBegin, mCount, outMachs, outIndices, &treeCount, maxTree);
 
-            uintptr_t coupler = *(const uintptr_t*)(parent + game_offsets::MACHINE_COUPLER_PTR);
+            uintptr_t coupler = SafeReadPtr(parent, game_offsets::MACHINE_COUPLER_PTR);
             if (IsPlausiblePtr(coupler)) {
-                uintptr_t childA = *(const uintptr_t*)(coupler + game_offsets::COUPLER_ATTACHED_A);
-                uintptr_t childB = *(const uintptr_t*)(coupler + game_offsets::COUPLER_ATTACHED_B);
+                uintptr_t childA = SafeReadPtr(coupler, game_offsets::COUPLER_ATTACHED_A);
+                uintptr_t childB = SafeReadPtr(coupler, game_offsets::COUPLER_ATTACHED_B);
                 AddMachineToTreeIfPresent(childA, mBegin, mCount, outMachs, outIndices, &treeCount, maxTree);
                 AddMachineToTreeIfPresent(childB, mBegin, mCount, outMachs, outIndices, &treeCount, maxTree);
             }
@@ -1108,24 +1141,37 @@ static void SehReadSiteAndContainer(
         out->seatIdx = *(const int32_t*)(site + g_build->siteSeat);
         out->ctrlMode = *(const int32_t*)(site + g_build->siteControl);
 
-        // Resolve active seated Machine* (API pointer first, direct machines[seatIdx] fallback)
-        uintptr_t machPtr = controlledMachine;
-        if (!machPtr && out->seatIdx >= 0) {
-            uintptr_t mBegin = *(const uintptr_t*)(site + g_build->siteMachinesVec);
-            uintptr_t mEnd   = *(const uintptr_t*)(site + g_build->siteMachinesVec + 8);
-            if (mBegin && mEnd > mBegin) {
-                size_t mCount = (size_t)(mEnd - mBegin) / sizeof(uintptr_t);
-                if ((size_t)out->seatIdx < mCount) {
-                    machPtr = *(const uintptr_t*)(mBegin + (size_t)out->seatIdx * sizeof(uintptr_t));
+        // Resolve active seated Machine* (API pointer first, direct machines[seatIdx] fallback).
+        // During seat transitions the API pointer can be stale (machine being swapped out);
+        // if it is no longer present in the machines vector, fall back to the seat slot
+        // instead of dereferencing a dangling pointer.
+        uintptr_t machVecBegin = *(const uintptr_t*)(site + g_build->siteMachinesVec);
+        uintptr_t machVecEnd   = *(const uintptr_t*)(site + g_build->siteMachinesVec + 8);
+        size_t vecCount = (machVecBegin && machVecEnd > machVecBegin)
+                              ? ((size_t)(machVecEnd - machVecBegin) / sizeof(uintptr_t)) : 0;
+        if (vecCount > 256) vecCount = 0;
+        uintptr_t machPtr = 0;
+        if (controlledMachine) {
+            if (vecCount == 0) {
+                machPtr = controlledMachine;   // no vector to validate against; trust the API
+            } else {
+                for (size_t i = 0; i < vecCount; ++i) {
+                    if (*(const uintptr_t*)(machVecBegin + i * sizeof(uintptr_t)) == controlledMachine) {
+                        machPtr = controlledMachine;
+                        break;
+                    }
                 }
             }
+        }
+        if (!machPtr && out->seatIdx >= 0 && vecCount > 0 && (size_t)out->seatIdx < vecCount) {
+            machPtr = *(const uintptr_t*)(machVecBegin + (size_t)out->seatIdx * sizeof(uintptr_t));
         }
         out->machinePtr = machPtr;
         if (apiMachName && apiMachName[0]) {
             snprintf(out->machineName, sizeof(out->machineName), "%s", apiMachName);
         } else if (machPtr) {
-            CopyGStrBounded((const GStr*)(machPtr + game_offsets::MACHINE_NAME_GSTR),
-                            out->machineName, sizeof(out->machineName));
+            SafeCopyGStr((const GStr*)(machPtr + game_offsets::MACHINE_NAME_GSTR),
+                         out->machineName, sizeof(out->machineName));
         }
 
         // SITE_CONTROL remains 2 while driving;
@@ -1202,7 +1248,7 @@ static void SehReadSiteAndContainer(
                                 for (int t = 1; t < treeCount; ++t) {
                                     uintptr_t m = treeMachs[t];
                                     char candName[64];
-                                    CopyGStrBounded((const GStr*)(m + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
+                                    SafeCopyGStr((const GStr*)(m + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
                                     if (candName[0]) {
                                         snprintf(out->attachName, sizeof(out->attachName), "%s", candName);
                                     }
@@ -1227,7 +1273,7 @@ static void SehReadSiteAndContainer(
                                     uintptr_t m = *(const uintptr_t*)(mBegin + i * sizeof(uintptr_t));
                                     if (!m || m == machPtr) continue;
                                     char candName[64];
-                                    CopyGStrBounded((const GStr*)(m + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
+                                    SafeCopyGStr((const GStr*)(m + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
                                     if (!IsMatchingCompanionBucket(out->machineName, candName)) continue;
 
                                     int32_t cIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, m, (int32_t)i);
@@ -1310,7 +1356,7 @@ static void SehReadSiteAndContainer(
                                     uintptr_t m = treeMachs[t];
                                     int32_t cIdx = FindOwnedContainerIdx(site, ownBegin, ownCount, m, treeIndices[t]);
                                     char candName[64];
-                                    CopyGStrBounded((const GStr*)(m + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
+                                    SafeCopyGStr((const GStr*)(m + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
                                     if (TryClassifyAttachedContainer(contBegin, contCount, cIdx, m, candName, out, &vehicleKind)) {
                                         foundIdx = cIdx;
                                         break;
@@ -1339,7 +1385,7 @@ static void SehReadSiteAndContainer(
                                                 char candName[64];
                                                 CopyGStrBounded((const GStr*)(entry + game_offsets::ATTACH_NAME), candName, sizeof(candName));
                                                 if (!candName[0] && attMachPtr) {
-                                                    CopyGStrBounded((const GStr*)(attMachPtr + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
+                                                    SafeCopyGStr((const GStr*)(attMachPtr + game_offsets::MACHINE_NAME_GSTR), candName, sizeof(candName));
                                                 }
                                                 if (TryClassifyAttachedContainer(contBegin, contCount, attContIdx, attMachPtr, candName, out, &vehicleKind)) {
                                                     foundIdx = attContIdx;
@@ -1414,24 +1460,38 @@ static void SehReadSiteAndContainer(
                                             roofBegin && roofEnd >= roofBegin && (size_t)(roofEnd - roofBegin) >= (size_t)nCells * sizeof(float)) {
                                             const float* ceilArr = (const float*)ceilBegin;
                                             const float* roofArr = (const float*)roofBegin;
+                                            // Physical capacity model (verified against a maz hauler bed on
+                                            // 25c710534b58: engine measurement overflowed at 13.61 m3 while
+                                            // the old lim-base formula claimed 21.21 m3):
+                                            //   - the grid origin (y=0) is the bed floor; the rim is lim.
+                                            //   - cell `base` can be negative (sub-floor phantom space the
+                                            //     engine silently accepts); material only physically occupies
+                                            //     [0, lim], so capacity must ignore base.
+                                            //   - cells with roof below the floor (outside the bed walls /
+                                            //     tailgate gap) contribute nothing.
                                             double capSum = 0.0;
-                                            double remSum = 0.0;
                                             for (int32_t ci = 0; ci < nCells; ++ci) {
-                                                const uint8_t* cell = (const uint8_t*)(cellsBegin + (size_t)ci * game_offsets::CONT_CELL_STRIDE);
-                                                float base = *(const float*)(cell + 0x00);
-                                                float layers = *(const float*)(cell + 0x10) +
-                                                               *(const float*)(cell + 0x14) +
-                                                               *(const float*)(cell + 0x18) +
-                                                               *(const float*)(cell + 0x1C);
                                                 float lim = (ceilArr[ci] < roofArr[ci]) ? ceilArr[ci] : roofArr[ci];
-                                                float capSpan = lim - base - 0.001f;
-                                                if (capSpan > 0.0f && isfinite(capSpan)) capSum += (double)capSpan;
-                                                float remSpan = lim - (base + layers) - 0.001f;
-                                                if (remSpan > 0.0005f && isfinite(remSpan)) remSum += (double)remSpan;
+                                                if (!isfinite(lim) || lim <= 0.0) continue;   // no bed above the floor here
+                                                capSum += (double)lim - 0.001;
                                             }
                                             double cellArea = (double)c->dx * (double)c->dz;
-                                            out->gridCapM3 = capSum * cellArea;
-                                            out->gridRemainM3 = remSum * cellArea;
+                                            double gridCap = capSum * cellArea;
+                                            // Safety net: never claim more than the container's own bounding
+                                            // box can hold (walls + irregular pile shape => 70% of OBB).
+                                            if (isfinite(c->half_x) && isfinite(c->half_y) && isfinite(c->half_z) &&
+                                                c->half_x > 0.05f && c->half_y > 0.05f && c->half_z > 0.05f &&
+                                                c->half_x < 10.0f && c->half_y < 10.0f && c->half_z < 10.0f) {
+                                                double obbCap = 8.0 * (double)c->half_x * (double)c->half_y * (double)c->half_z * 0.70;
+                                                if (gridCap > obbCap) gridCap = obbCap;
+                                            }
+                                            out->gridCapM3 = gridCap;
+                                            // Remaining space from the engine's own measurement of what is
+                                            // physically in the grid (out->containerM3 was set just above) -
+                                            // robust regardless of how the engine tracks per-cell layers.
+                                            double measNow = (isfinite(out->containerM3) && out->containerM3 > 0.0)
+                                                             ? out->containerM3 : 0.0;
+                                            out->gridRemainM3 = (gridCap > measNow) ? (gridCap - measNow) : 0.0;
                                         }
                                     }
                                 } else if (!hasGrid) {
@@ -1727,6 +1787,137 @@ static void SehLogLoaderDiag(uintptr_t site, uintptr_t loaderMachPtr, int32_t co
     }
 }
 
+// One-shot grid diagnostic: dumps raw ContainerGrid cell statistics so we can
+// see exactly which field overstates the bed's physical rim capacity.
+static void SehLogGridDiag(uintptr_t site, int32_t contIdx) {
+    __try {
+        uintptr_t cBegin = *(const uintptr_t*)(site + g_build->siteContainersVec);
+        uintptr_t cEnd   = *(const uintptr_t*)(site + g_build->siteContainersVec + 8);
+        if (!cBegin || cEnd <= cBegin || contIdx < 0) return;
+        size_t contBytes = (size_t)(cEnd - cBegin);
+        if (contBytes % game_offsets::CONTAINER_STRIDE != 0) return;
+        if ((size_t)contIdx >= contBytes / game_offsets::CONTAINER_STRIDE) return;
+        const GameContainer* c = (const GameContainer*)(cBegin + (size_t)contIdx * game_offsets::CONTAINER_STRIDE);
+        int32_t nCells = c->cols_x * c->cols_z;
+        double cellArea = (double)c->dx * (double)c->dz;
+        double area = (double)c->cols_x * (double)c->dx * (double)c->cols_z * (double)c->dz;
+        double ceilH = (isfinite(c->ceil) && c->ceil > 0.15) ? (double)c->ceil : 0.8;
+        double measM3 = g_contVolumeM3 ? g_contVolumeM3((const void*)((const uint8_t*)c + 0x108)) : -1.0;
+        ml->Log(MOD, "grid_diag: cont=%d cols=%dx%d nCells=%d dx=%.4f dz=%.4f cellArea=%.4f ceilField=%.3f fallbackEst=%.2f measM3=%.2f",
+                contIdx, c->cols_x, c->cols_z, nCells, c->dx, c->dz, cellArea, c->ceil, area * ceilH * 0.95, measM3);
+        if (nCells <= 0 || nCells > 4096) return;
+        uintptr_t cellsBegin = *(const uintptr_t*)((const uint8_t*)c + game_offsets::CONT_CELLS_VEC);
+        uintptr_t cellsEnd   = *(const uintptr_t*)((const uint8_t*)c + game_offsets::CONT_CELLS_VEC + 8);
+        uintptr_t ceilBegin  = *(const uintptr_t*)((const uint8_t*)c + game_offsets::CONT_CEIL_GRID_VEC);
+        uintptr_t ceilEnd    = *(const uintptr_t*)((const uint8_t*)c + game_offsets::CONT_CEIL_GRID_VEC + 8);
+        uintptr_t roofBegin  = *(const uintptr_t*)((const uint8_t*)c + game_offsets::CONT_ROOF_GRID_VEC);
+        uintptr_t roofEnd    = *(const uintptr_t*)((const uint8_t*)c + game_offsets::CONT_ROOF_GRID_VEC + 8);
+        if (!cellsBegin || (size_t)(cellsEnd - cellsBegin) != (size_t)nCells * game_offsets::CONT_CELL_STRIDE ||
+            !ceilBegin || (size_t)(ceilEnd - ceilBegin) < (size_t)nCells * sizeof(float) ||
+            !roofBegin || (size_t)(roofEnd - roofBegin) < (size_t)nCells * sizeof(float)) {
+            ml->Log(MOD, "grid_diag: cell vectors missing/odd (cells=0x%llX..0x%llX ceil=0x%llX..0x%llX roof=0x%llX..0x%llX)",
+                    (unsigned long long)cellsBegin, (unsigned long long)cellsEnd,
+                    (unsigned long long)ceilBegin, (unsigned long long)ceilEnd,
+                    (unsigned long long)roofBegin, (unsigned long long)roofEnd);
+            return;
+        }
+        const float* ceilArr = (const float*)ceilBegin;
+        const float* roofArr = (const float*)roofBegin;
+        float baseMin = 0.0f, baseMax = 0.0f, limMin = 0.0f, limMax = 0.0f;
+        double layersSum = 0.0, capSumLim = 0.0, capSumOld = 0.0;
+        int limPosCount = 0;
+        bool first = true;
+        for (int32_t ci = 0; ci < nCells; ++ci) {
+            const uint8_t* cell = (const uint8_t*)(cellsBegin + (size_t)ci * game_offsets::CONT_CELL_STRIDE);
+            float base = *(const float*)(cell + 0x00);
+            float layers = *(const float*)(cell + 0x10) + *(const float*)(cell + 0x14) +
+                           *(const float*)(cell + 0x18) + *(const float*)(cell + 0x1C);
+            float lim = (ceilArr[ci] < roofArr[ci]) ? ceilArr[ci] : roofArr[ci];
+            if (first) { baseMin = baseMax = base; limMin = limMax = lim; first = false; }
+            if (base < baseMin) baseMin = base;
+            if (base > baseMax) baseMax = base;
+            if (lim < limMin) limMin = lim;
+            if (lim > limMax) limMax = lim;
+            layersSum += (double)layers;
+            float oldSpan = lim - base - 0.001f;
+            if (oldSpan > 0.0f && isfinite(oldSpan)) capSumOld += (double)oldSpan;
+            if (isfinite(lim) && lim > 0.0f) {
+                ++limPosCount;
+                capSumLim += (double)lim - 0.001;
+            }
+        }
+        double obbCap = (isfinite(c->half_x) && isfinite(c->half_y) && isfinite(c->half_z) &&
+                         c->half_x > 0.05f && c->half_y > 0.05f && c->half_z > 0.05f &&
+                         c->half_x < 10.0f && c->half_y < 10.0f && c->half_z < 10.0f)
+                        ? 8.0 * (double)c->half_x * (double)c->half_y * (double)c->half_z * 0.70 : -1.0;
+        double newCap = capSumLim * cellArea;
+        if (obbCap >= 0.0 && newCap > obbCap) newCap = obbCap;
+        ml->Log(MOD, "grid_diag: base=%.3f..%.3f lim=%.3f..%.3f limPos=%d/%d avgLayers=%.3f",
+                baseMin, baseMax, limMin, limMax, limPosCount, nCells, layersSum / (double)nCells);
+        ml->Log(MOD, "grid_diag: capOld=%.2f capLim=%.2f obbCap=%.2f => finalCap=%.2f measM3=%.2f (floor-origin model)",
+                capSumOld * cellArea, capSumLim * cellArea, obbCap, newCap, measM3);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ml->Log(MOD, "grid_diag: SEH fault");
+    }
+}
+
+// Learned physical spill caps (see g_spillCaps). Returns true when a brand-new
+// cap was recorded (caller logs it); existing caps only tighten silently.
+static bool LearnSpillCap(uintptr_t mach, double m3) {
+    if (!mach || !(m3 > 0.2)) return false;
+    for (int i = 0; i < g_spillCapCount; ++i) {
+        if (g_spillCaps[i].mach == mach) {
+            if (m3 < g_spillCaps[i].m3) g_spillCaps[i].m3 = m3;   // keep the tightest observation
+            return false;
+        }
+    }
+    if (g_spillCapCount < 8) {
+        g_spillCaps[g_spillCapCount].mach = mach;
+        g_spillCaps[g_spillCapCount].m3 = m3;
+        g_spillCapCount++;
+        return true;
+    }
+    return false;
+}
+
+static double GetSpillCap(uintptr_t mach) {
+    for (int i = 0; i < g_spillCapCount; ++i) {
+        if (g_spillCaps[i].mach == mach) return g_spillCaps[i].m3;
+    }
+    return 0.0;
+}
+
+// ============================================================================
+// Fault bookkeeping: SEH faults are transient (e.g. machines being swapped
+// during a seat switch). Pause the spawner briefly with backoff, then retry
+// automatically instead of latching the mod off until the game restarts.
+// ============================================================================
+
+static void MarkFault(const char* where) {
+    ULONGLONG nowMs = GetTickCount64();
+    g_faulted = true;
+    g_faultCount++;
+    int mult = (g_faultCount < 6) ? g_faultCount : 6;   // 1.5s .. 9s backoff
+    ULONGLONG delayMs = 1500ULL * (ULONGLONG)mult;
+    g_faultRetryAtMs = nowMs + delayMs;
+    ml->Log(MOD, "SEH fault (%s) #%d - spawner paused %.1fs, then auto-retry", where, g_faultCount, (double)delayMs / 1000.0);
+    EnterCriticalSection(&g_lock);
+    g_state.faulted = true;
+    g_state.pouring = false;
+    LeaveCriticalSection(&g_lock);
+}
+
+static void ClearFault(const char* why) {
+    if (!g_faulted) return;
+    int count = g_faultCount;
+    g_faulted = false;
+    g_faultCount = 0;
+    ml->Log(MOD, "guarded read recovered (%s) after %d fault(s) - spawner re-enabled", why, count);
+    EnterCriticalSection(&g_lock);
+    g_state.faulted = false;
+    LeaveCriticalSection(&g_lock);
+}
+
 // ============================================================================
 // Tick callback (main simulation thread)
 // ============================================================================
@@ -1755,6 +1946,19 @@ static void OnTick(uintptr_t site) {
     pourHeld = !hotkeysSuppressed && IsHotkeyDownRaw(g_hotkeys[HK_HOLD_POUR].hotkey);
     LeaveCriticalSection(&g_lock);
 
+    {
+        // One-shot diagnostic: key polling is focus-gated, so log once when the
+        // game window is not foreground (helps tell "key dead" from "not focused").
+        static bool s_fgWarned = false;
+        bool fg = IsGameWindowForeground();
+        if (!fg && !s_fgWarned) {
+            s_fgWarned = true;
+            ml->Log(MOD, "hotkey note: game window not foreground - key polling paused until the game has focus");
+        } else if (fg) {
+            s_fgWarned = false;
+        }
+    }
+
     if (pressed[HK_TOGGLE_MENU] || pressed[HK_ALT_TOGGLE_MENU]) {
         bool nowOpen = !g_menuOpen.load();
         if (nowOpen) {
@@ -1774,7 +1978,8 @@ static void OnTick(uintptr_t site) {
         ml->Toast(nextSafety ? "Hauler Fill: Spawn Safety ON" : "Hauler Fill: Spawn Safety OFF");
     }
 
-    if (!site || !g_buildSupported || g_faulted) {
+    bool faultCooldown = g_faulted && (nowMs < g_faultRetryAtMs);
+    if (!site || !g_buildSupported || faultCooldown) {
         g_menuOpen.store(false);
         g_rebindSlot.store(-1);
         g_reqUiPouring.store(false);
@@ -1831,14 +2036,10 @@ static void OnTick(uintptr_t site) {
     SehSiteRead snap;
     SehReadSiteAndContainer(site, apiControlled, apiMachName, &snap);
     if (!snap.ok) {
-        g_faulted = true;
-        ml->Log(MOD, "SEH fault reading site state; disabling spawner for safety");
-        EnterCriticalSection(&g_lock);
-        g_state.faulted = true;
-        g_state.pouring = false;
-        LeaveCriticalSection(&g_lock);
+        MarkFault("site read");
         return;
     }
+    ClearFault("site read succeeded");
 
     uintptr_t controlled = snap.machinePtr;
     const char* machName = snap.machineName;
@@ -1851,6 +2052,20 @@ static void OnTick(uintptr_t site) {
     // Relaxed tilt thresholds when safety is on (still stops steep dump/tipping), bypassed when safety is off.
     float minAxisY = isBucket ? 0.42f : 0.70f;
     bool containerTilted = spawnSafety && inVehicle && (snap.containerCopy.axis_y[1] < minAxisY);
+
+    // One-shot per grid container: dump raw grid stats so build-specific capacity
+    // errors (e.g. grid math says 18 m3 but the bed physically spills at 13 m3)
+    // are visible in the log without needing a repro on demand.
+    {
+        static uintptr_t s_diagSite = 0;
+        static int32_t s_diagCont = -999;
+        if (inVehicle && hasGrid && snap.debugContIdx >= 0 &&
+            (site != s_diagSite || snap.debugContIdx != s_diagCont)) {
+            s_diagSite = site;
+            s_diagCont = snap.debugContIdx;
+            SehLogGridDiag(site, snap.debugContIdx);
+        }
+    }
 
     bool mpOnline = false;
     bool mpGuest = false;
@@ -1947,6 +2162,14 @@ static void OnTick(uintptr_t site) {
                 estCapM3 = ContainsCaseInsensitive(snap.attachName, "large") ? 2.2 : 1.4;
             }
         }
+    }
+
+    // Learned physical spill cap: once the game shows material spilling out of a
+    // machine's bed, cap the estimated capacity (and the pour target derived from
+    // it) at the measured spill volume. Cleared on restart; keyed per machine.
+    {
+        double spillCapM3 = GetSpillCap(controlled);
+        if (spillCapM3 > 0.0 && estCapM3 > spillCapM3) estCapM3 = spillCapM3;
     }
 
     // Apply UI slider changes & material selection
@@ -2249,12 +2472,8 @@ static void OnTick(uintptr_t site) {
                 double addedM3 = 0.0;
                 int steps = SehFillGridBatch(site, snap.debugContIdx, activeMatId, budgetM3, &addedM3);
                 if (steps < 0) {
-                    g_faulted = true;
-                    EnterCriticalSection(&g_lock);
-                    g_state.faulted = true;
-                    g_state.pouring = false;
-                    LeaveCriticalSection(&g_lock);
-                    ml->Toast("Hauler Fill encountered an error and stopped");
+                    MarkFault("grid fill");
+                    ToastDebounced("Hauler Fill hit a transient memory error - retrying...", 4000);
                 } else {
                     bool fullStop = (addedM3 <= 1e-6);
                     bool drainingOut = false;
@@ -2268,7 +2487,7 @@ static void OnTick(uintptr_t site) {
                         if (spawnSafety &&
                             ((g_gridTicksSinceGain >= 30U && g_gridAddedSinceGain >= 0.45 &&
                               snap.containerM3 < g_gridBaselineM3 + g_gridAddedSinceGain * 0.30) ||
-                             (g_gridTicksSinceGain >= 14U && g_gridAddedSinceGain >= 0.25 &&
+                             (g_gridTicksSinceGain >= 6U && g_gridAddedSinceGain >= 0.15 &&
                               snap.containerM3 + 0.05 < g_gridBaselineM3))) {
                             drainingOut = true;
                         }
@@ -2281,6 +2500,10 @@ static void OnTick(uintptr_t site) {
                     }
                     LeaveCriticalSection(&g_lock);
                     if (spawnSafety && drainingOut) {
+                        if (LearnSpillCap(controlled, snap.containerM3)) {
+                            ml->Log(MOD, "spill cap learned: %.1f M3 for this machine - future pours stop earlier automatically",
+                                    snap.containerM3);
+                        }
                         ToastDebounced("Material spilling out (check tailgate / bed) - stopped!", 2000);
                     } else if (spawnSafety && fullStop) {
                         ToastDebounced("Container full - stopped to prevent overspill");
@@ -2292,12 +2515,8 @@ static void OnTick(uintptr_t site) {
             int nSpawned = SehSpawnGrainsBatch(site, &snap.containerCopy, isBucket, fillRatioForSpawn,
                                                activeMatId, spawnHeight, batchCount, &poolFull);
             if (nSpawned < 0) {
-                g_faulted = true;
-                EnterCriticalSection(&g_lock);
-                g_state.faulted = true;
-                g_state.pouring = false;
-                LeaveCriticalSection(&g_lock);
-                ml->Toast("Hauler Fill encountered an error and stopped");
+                MarkFault("grain spawn");
+                ToastDebounced("Hauler Fill hit a transient memory error - retrying...", 4000);
             } else {
                 bool stalledOverflow = false;
                 EnterCriticalSection(&g_lock);
@@ -2539,7 +2758,7 @@ static void OnFrame(uintptr_t site) {
         }
 
         if (!s.buildSupported || s.faulted) {
-            paper::Note(s.faulted ? "Spawner stopped due to memory guard fault." : "Unsupported game build (requires 5c25db8fe242, 3c3449b46d64, or 25c710534b58).");
+            paper::Note(s.faulted ? "Spawner paused (memory guard) - retrying automatically." : "Unsupported game build (requires 5c25db8fe242, 3c3449b46d64, or 25c710534b58).");
             ImGui::End();
             return;
         }

@@ -32,7 +32,7 @@ A C++ code mod for **Dirt Town** (`0.2.0`, build `25c710534b58`, plus `3c3449b46
 ## Installation (Players)
 
 1. Install **Dirt Town Resilient Mod Loader** (or **Dirt Town Mod Loader 4.0.0+**) (`version.dll` placed next to `dirttown.exe` in your Dirt Town game folder).
-2. Download `Hauler_Fill_v1.2.1.zip` and either:
+2. Download `Hauler_Fill_v1.2.2.zip` and either:
    - Extract the `hauler_fill/` folder (containing `hauler_fill.dll` and `mod.toml`) into `...\Dirt Town\mods\hauler_fill\`, **or**
    - Place the `.zip` directly inside `...\Dirt Town\mods\`.
 3. Launch Dirt Town, sit in a hauler or a wheel loader with a bucket attached, and press **`Insert`** or hold **`Delete`**.
